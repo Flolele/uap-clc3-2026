@@ -30,11 +30,11 @@ your own private fork, practicing the lecture concepts.
 
 ## The upload token (`UPLOAD_TOKEN`)
 
-- **Why it exists:** the upload endpoint `POST /upload` on the container app is public — anyone with
-  the ingress FQDN can reach it. The `X-Upload-Token` header is a shared-secret check so that only
-  you can push blobs into *your* storage account. The token reaches the app as the container-app
-  secret `upload-token`, set from the Bicep `uploadToken` parameter
-  (`infrastructure/main.bicep` → `modules/containerapp.bicep`).
+- **Why it exists:** the upload endpoint `POST /api/upload` (an HTTP function in the function app) is
+  public — anyone who knows the function app host name can reach it. The `X-Upload-Token` header is a
+  shared-secret check so that only you can push blobs into *your* storage account. The token reaches
+  the function app as the app setting `UPLOAD_TOKEN`, set from the Bicep `uploadToken` parameter
+  (`infrastructure/main.bicep` → `modules/function.bicep`).
 - **Who creates it — not you:** `scripts/preflight.sh` step 6 generates the token **once**
   (`openssl rand -hex 16`), prints it for your local deploy (Phase 1, step 8), and stores it as the
   repo secret `UPLOAD_TOKEN` via `gh secret set UPLOAD_TOKEN`. On later runs it keeps an existing
@@ -44,7 +44,7 @@ your own private fork, practicing the lecture concepts.
   failure mode to know: if you deploy manually with a *self-generated* token and a CI `infra-deploy`
   run happens afterwards, the CI secret overwrites yours and your saved token returns 401 — read the
   current value back with
-  `az containerapp secret show --name <containerAppName> --resource-group <rg> --secret-name upload-token --query value -o tsv`
+  `az functionapp config appsettings list --name <functionAppName> --resource-group <rg> --query "[?name=='UPLOAD_TOKEN'].value" -o tsv`
   and retry (see Phase 3 step 1 and **Troubleshooting**, validation.md E14).
 
 ---
@@ -57,7 +57,7 @@ You build a small **image-analysis pipeline**: a student uploads a photo (e.g. `
 web app, the image lands in blob storage, an event notifies a serverless function, the function asks
 a **Foundry vision-language model** (`gpt-5-mini`) to describe the image, and the resulting JSON is
 stored in Cosmos DB — all deployed from your private GitHub fork, observable in one Log Analytics
-workspace, and cheap (the only fixed cost is ACR Basic at ~$0.17/day; everything else is free at this
+workspace, and cheap (there is no fixed daily cost; everything is consumption-based or free at this
 scale on Azure for Students).
 
 ## Target architecture
@@ -71,21 +71,18 @@ flowchart LR
   user(["Student: curl / Postman / browser form"])
 
   subgraph rg["Azure resource group (single region, from preflight)"]
-    ca["Container App ca-upload-*<br/>FastAPI upload endpoint, port 8080<br/>scale-to-zero, system identity"]
-    acr["ACR acr-* (Basic)<br/>image: upload-app"]
     st["Storage st-* (GPv2)<br/>container 'imageanalysis'"]
     eg["Event Grid system topic systopic-*<br/>BlobCreated events"]
-    fn["Function App func-* (Flex Consumption, Python 3.13)<br/>AnalyzeImage: blob input binding"]
+    fn["Function App func-* (Flex Consumption, Python 3.13)<br/>UploadImage: HTTP upload endpoint (token-protected)<br/>AnalyzeImage: blob input binding"]
     foundry["Foundry ais-* + project clc3-project<br/>model deployment gpt-5-mini"]
     cosmos["Cosmos DB cosmos-* (serverless)<br/>ImageAnalysis / results"]
   end
 
-  user -->|"1. POST /upload + X-Upload-Token"| ca
-  acr -->|"image pull (ACR admin credentials)"| ca
-  ca -->|"2. PUT blob<br/>(Storage Blob Data Contributor)"| st
+  user -->|"1. POST /api/upload + X-Upload-Token"| fn
+  fn -->|"2. PUT blob (UploadImage)<br/>(Storage Blob Data Owner)"| st
   st -->|"3. BlobCreated event"| eg
   eg -->|"4. webhook /runtime/webhooks/blobs"| fn
-  fn -->|"5. read blob (input binding)"| st
+  fn -->|"5. AnalyzeImage reads blob (input binding)"| st
   fn -->|"6. Foundry SDK call, Entra ID (Azure AI User)"| foundry
   fn -->|"7. JSON result via Cosmos output binding<br/>(Cosmos DB Built-in Data Contributor)"| cosmos
 ```
@@ -94,15 +91,13 @@ flowchart LR
 
 | Service | Resource (name pattern) | Role in the pipeline |
 |---|---|---|
-| **Container Apps** | app `ca-upload-*` in env `cae-*` | Public HTTPS upload endpoint `POST /upload` (token-protected), scale-to-zero; writes the uploaded file to storage |
-| **Azure Container Registry** | `acr-*` (Basic SKU) | Stores the `upload-app` Docker image; the app pulls it with the ACR admin user (Express environments do not support identity-based pulls) |
 | **Storage (GPv2)** | `st-*`, container `imageanalysis` | Landing zone for uploaded images; emits `BlobCreated` events |
 | **Event Grid** (system topic) | `systopic-*` | Routes `BlobCreated` events to the function's blob webhook |
 | **Function App** (Flex Consumption, Python 3.13) | `func-*` | `AnalyzeImage` (blob trigger): reads the blob, calls the model via the Foundry SDK with managed identity, writes the result via Cosmos output binding |
 | **Azure AI Foundry** | account `ais-*`, project `clc3-project`, deployment `gpt-5-mini` | Vision-language model (version `2025-08-07`, `GlobalStandard`) that returns the image analysis as JSON |
 | **Cosmos DB** (serverless) | `cosmos-*`, db `ImageAnalysis`, container `results` (pk `/filename`) | Stores one analysis document per image (`id` = file name) |
 | **Log Analytics + App Insights** | `log-*`, `appi-*` | Central logs/metrics/traces for all resources (Phase 3) |
-| **GitHub** (your private fork + Actions) | fork of this repo | Source code and the three CI/CD workflows that deploy infra, function and container app with your az CLI token |
+| **GitHub** (your private fork + Actions) | fork of this repo | Source code and the two CI/CD workflows that deploy infra and the function app (analysis + upload endpoint) with your az CLI token |
 
 All Azure resources live in **one resource group in one region** (the `RECOMMENDED LOCATION` from
 preflight), deployed by a single subscription-scope Bicep deployment. Access between services is
@@ -131,8 +126,7 @@ flowchart TB
     sto["storage.bicep<br/>GPv2 storage + 'imageanalysis' container<br/>+ Event Grid system topic"]
     fnd["foundry.bicep<br/>AIServices account + project + gpt-5-mini deployment"]
     cos["cosmosdb.bicep<br/>serverless Cosmos DB: ImageAnalysis/results"]
-    fnm["function.bicep<br/>Flex Consumption plan + function app (system identity)"]
-    cam["containerapp.bicep<br/>ACA env (LA-backed) + ACR (Basic) + upload app"]
+    fnm["function.bicep<br/>Flex Consumption plan + function app (system identity)<br/>AnalyzeImage + HTTP upload endpoint"]
     rbac["rbac.bicep + cosmosdb-rbac.bicep<br/>role assignments (managed identities only)"]
     diag["diagnostics.bicep<br/>diagnostic settings -> LA workspace"]
   end
@@ -142,11 +136,9 @@ flowchart TB
   main --> fnd
   main --> cos
   main --> fnm
-  main --> cam
   main --> rbac
   main --> diag
   rbac -.->|"needs principalIds"| fnm
-  rbac -.-> cam
   diag -.->|"needs resources + workspace"| mon
 ```
 
@@ -181,32 +173,31 @@ flowchart TB
      --template-file infrastructure/main.bicep \
      --parameters rgName=rg-clc3-<your-lastname> location=$LOC uploadToken=$UPLOAD_TOKEN
    ```
-   **Save the printed outputs** (`functionAppName`, `uploadAppFqdn`, `acrName`, `acrLoginServer`, `containerAppName`, `storageAccountName`, `cosmosAccountEndpoint`, `foundryProjectEndpoint`, …) — steps in later phases use them.
+   **Save the printed outputs** (`functionAppName`, `uploadUrl`, `storageAccountName`, `cosmosAccountEndpoint`, `foundryProjectEndpoint`, …) — steps in later phases use them.
 9. **Watch the deployment in the Portal**: subscription → **Deployments** → `clc3-2026` → operations/resources/outputs.
 10. **Explore every resource in the Portal** (RG → Overview → click each):
     - Storage `st*`: Data storage → Containers → `imageanalysis`; note the Event Grid **system topic** `systopic-*`; Access control (IAM) → role assignments.
     - Foundry `ais-*` → project `clc3-project` → **Model catalog / Deployments**: `gpt-5-mini`, version `2025-08-07`, SKU `GlobalStandard`, capacity. Endpoint + keys blade (note: RBAC, not keys).
     - Cosmos `cosmos-*`: Data Explorer → `ImageAnalysis` / `results` → partition key `/filename`; Settings → serverless.
-    - Container Apps env `cae-*` + app `ca-upload-*`: note the placeholder image and ingress FQDN (the revision becomes healthy only in Phase 2).
     - Function app `func-*` + plan `asp-*`: Overview → Flex Consumption; Configuration → app settings (identity-based connections, `APPLICATIONINSIGHTS_CONNECTION_STRING` with AAD).
-    - ACR `acr*`: Repositories (empty until Phase 2); Access control → AcrPull assignment.
+    - Function app `func-*`: the Functions list is empty until the code is published in Phase 2 (then `AnalyzeImage`, `UploadImage`, `UploadForm`, `Health`).
     - LAW `log-*` + App Insights `appi-*`: retention 30 days; workspace-based App Insights.
 
 ## Questions to answer (Phase 1)
 
 1. Name the deployment methods available in Azure and state which one you used in step 8 and why it fits IaC.
-2. What does `take(uniqueString(subscription().subscriptionId, rgName), 16)` guarantee, and why is the length capped at 16 for storage/ACR/Cosmos names?
+2. What does `take(uniqueString(subscription().subscriptionId, rgName), 16)` guarantee, and why is the length capped at 16 for storage/Cosmos names?
 3. Trace one example of resource chaining: how does `function.bicep` learn the storage account name? (`storage.outputs.*` → module params)
 4. What is the purpose of `dependsOn` in `main.bicep`, and which dependency is implicit via outputs?
 5. In the Portal, where do you see which role assignments exist, and which built-in roles are used? (Storage Blob Data Contributor/Owner, AcrPull, Foundry User, …)
-6. Which resource in the RG currently costs a fixed daily amount, and how much? (ACR Basic, $0.17/day)
-7. Why is the container app revision not healthy yet at this point? What fixes it in Phase 2?
+6. Which resource in the RG costs a fixed daily amount? (None — everything is consumption-based or free-tier at this scale.)
+7. Why does the function app have no functions yet at this point? What fixes it in Phase 2?
 
 ---
 
 # Phase 2 — Ship it: CI/CD + Foundry model (~60 min)
 
-**Concepts:** 4, 5, 1. **Deliverable:** function + container app deployed via the GitHub Actions workflows; Foundry model inspected in the portal. (The manual commands in the blue info boxes are **optional** — they show the same deployments without CI.)
+**Concepts:** 4, 5, 1. **Deliverable:** function app (analysis + upload endpoint) deployed via the GitHub Actions workflows; Foundry model inspected in the portal. (The manual commands in the blue info boxes are **optional** — they show the same deployments without CI.)
 
 **Phase 2 diagram — how your fork gets wired and how the CI workflows deploy** (raw: [cicd.mermaid](diagrams/cicd.mermaid)):
 
@@ -230,8 +221,7 @@ flowchart LR
   subgraph actions["GitHub Actions (ubuntu-latest)"]
     login["Login step: decode AZURE_CLI_TOKENS<br/>into $HOME/.azure, az account set"]
     infra["infra-deploy.yml<br/>az deployment sub create (Bicep, subscription scope)"]
-    caDeploy["containerapp-deploy.yml<br/>docker build + push to ACR (runner-side),<br/>az containerapp registry set + update"]
-    fnDeploy["function-deploy.yml<br/>func publish --python --build local,<br/>Event Grid webhook subscription"]
+    fnDeploy["function-deploy.yml<br/>func publish --python --build local<br/>(analysis + upload endpoint), health check,<br/>Event Grid webhook subscription"]
   end
 
   subgraph azure["Azure subscription (student's own)"]
@@ -244,9 +234,7 @@ flowchart LR
   push --> login
   login --> infra
   infra --> resources
-  infra -->|"resource names read back via<br/>az deployment sub show outputs"| caDeploy
   infra --> fnDeploy
-  caDeploy --> resources
   fnDeploy --> resources
 ```
 
@@ -255,12 +243,12 @@ flowchart LR
 1. **Wire the fork for CI**: re-run `bash scripts/preflight.sh` (step 6 pushes the repo secret + variables via `gh`). Verify: your fork → Settings → Secrets and variables → Actions.
 2. **Trigger CI** — no code change needed; use the **Run workflow** button for each workflow on `main`:
    repo → **Actions** → select the workflow → **Run workflow** dropdown → Branch: `main` → **Run workflow**.
-   Do this for `infra-deploy`, then `containerapp-deploy`, then `function-deploy` — and **wait for each run to finish** before starting the next (and before the manual steps below). While they run, read the three workflow files in `.github/workflows/`.
-   (Alternative trigger: push a change to `main` — e.g. add a `// ci trigger` comment line to `infrastructure/main.bicep` and push. `infra-deploy` fires on `infrastructure/**` changes, `containerapp-deploy` on `src/upload-app/**`, `function-deploy` on `src/image-analysis-function/**`.)
+   Do this for `infra-deploy`, then `function-deploy` — and **wait for each run to finish** before starting the next (and before the manual steps below). While they run, read the two workflow files in `.github/workflows/`.
+   (Alternative trigger: push a change to `main` — e.g. add a `// ci trigger` comment line to `infrastructure/main.bicep` and push. `infra-deploy` fires on `infrastructure/**` changes, `function-deploy` on `src/image-analysis-function/**`.)
 
-   **You already deployed the infrastructure manually in Phase 1 — that is fine, do not delete anything:** the CI `infra-deploy` run is an *incremental* update of the same subscription-level deployment (same template, same parameters), so it creates **no new resources** — it just re-applies the existing ones. It also re-applies the same `UPLOAD_TOKEN` (the preflight secret you used in Phase 1), so your saved token keeps working, and if an app image was already pushed to your ACR it keeps that image instead of resetting the container app to the placeholder.
+   **You already deployed the infrastructure manually in Phase 1 — that is fine, do not delete anything:** the CI `infra-deploy` run is an *incremental* update of the same subscription-level deployment (same template, same parameters), so it creates **no new resources** — it just re-applies the existing ones. It also re-applies the same `UPLOAD_TOKEN` (the preflight secret you used in Phase 1), so your saved token keeps working.
 
-   After `containerapp-deploy` and `function-deploy` succeed, the function (`AnalyzeImage`) and the upload app are live — **steps 3–5 below are optional manual equivalents**, shown so you can see and compare what the workflows do.
+   After `function-deploy` succeeds, both functions (`AnalyzeImage` and the `UploadImage` upload endpoint) are live — **steps 3–4 below are optional manual equivalents**, shown so you can see and compare what the workflows do.
 
 3. > [!NOTE]
    > **Optional — manual function deploy** (not required: the `function-deploy` workflow already published the function). Run this to see the same deployment done from your machine without CI ([README step 5](../README.md#5-deploy-the-function-flex-consumption--python)):
@@ -292,29 +280,14 @@ flowchart LR
    >   --subject-begins-with "/blobServices/default/containers/imageanalysis/blobs/"
    > ```
 
-5. > [!NOTE]
-   > **Optional — manual container app deploy** (not required: the `containerapp-deploy` workflow already built the image on the runner, pushed it to your ACR, ran `registry set`, and updated the app). Run this to see the runner-side build done locally on your machine ([README step 6](../README.md#6-deploy-the-upload-container-app)):
-   >
-   > ```bash
-   > ACR=<acrName>; SERVER=<acrLoginServer>
-   > TOKEN=$(az acr login --name "$ACR" --expose-token --query accessToken -o tsv)
-   > echo "$TOKEN" | docker login "$SERVER" -u 00000000-0000-0000-0000-000000000000 --password-stdin
-   > docker build --platform linux/amd64 -t "$SERVER/upload-app:latest" -f src/upload-app/Dockerfile src/upload-app
-   > docker push "$SERVER/upload-app:latest"
-   > az containerapp registry set --name <containerAppName> --resource-group $RG --server "$SERVER" \
-   >   --username "$(az acr credential show -n "$ACR" --query username -o tsv)" \
-   >   --password "$(az acr credential show -n "$ACR" --query 'passwords[0].value' -o tsv)"
-   > az containerapp update --name <containerAppName> --resource-group $RG --image "$SERVER/upload-app:latest"
-   > ```
-
-6. **Foundry in the Portal** (ai.azure.com): project `clc3-project` → **Playground** → send `test.jpeg`, inspect the request/response JSON (inputs/outputs); **Model catalog** → deployed model: name, version `2025-08-07`, SKU, capacity, TPM quota; **Monitoring**: requests, latency, tokens.
+5. **Foundry in the Portal** (ai.azure.com): project `clc3-project` → **Playground** → send `test.jpeg`, inspect the request/response JSON (inputs/outputs); **Model catalog** → deployed model: name, version `2025-08-07`, SKU, capacity, TPM quota; **Monitoring**: requests, latency, tokens.
 
 ## Questions to answer (Phase 2)
 
-1. Why does the CI build the image on the runner (`docker build`) instead of `az acr build`? Which SKU would ACR Tasks need?
+1. Why is the upload endpoint an HTTP function inside the existing function app instead of a separate container app with a registry? (Think: Express environments / ACR issues on student subscriptions, extra resources, fixed cost.)
 2. How does the GitHub runner authenticate to Azure without a service principal? What exactly is in the `AZURE_CLI_TOKENS` secret, and why must the fork be private?
-3. How does the runner authenticate to ACR for `docker push`? (`az acr login --expose-token`)
-4. Why does the container app pull from ACR with the admin user (username/password secret) instead of its managed identity, and why is the registry entry set by the workflow rather than in the Bicep template?
+3. How does the upload function authenticate to Storage without keys? (Which identity, which role, which app setting provides the blob endpoint?)
+4. Why is the upload function `ANONYMOUS` at the platform level, and how is it still protected against abuse and runaway cost?
 5. Why is the Event Grid subscription created only *after* `func publish`? What endpoint does it use and which system key authenticates it?
 6. Why does Flex Consumption need `--build local`? What breaks on macOS without the `PIP_*` env vars?
 7. Which model version is deployed and why not `gpt-4o-mini`? Where do you check deprecations?
@@ -334,11 +307,9 @@ flowchart LR
 %% Rendered by GitHub when this file is opened; linked from README.md.
 flowchart LR
   subgraph resources["Exercise resources (rg-clc3-*)"]
-    aca["Container Apps env<br/>appLogsConfiguration -> log-analytics<br/>(ContainerAppConsoleLogs / SystemLogs / HTTPLogs)"]
     fnapp["Function App<br/>App Insights (workspace-based, AAD) -> AppTraces/AppRequests<br/>+ diagnostic setting: FunctionAppLogs"]
     st["Storage account<br/>account metrics + blobServices/default child:<br/>StorageRead/Write/Delete -> StorageBlobLogs"]
     cosmos["Cosmos DB<br/>DataPlaneRequests, QueryRuntimeStatistics,<br/>PartitionKeyStatistics/RUConsumption, ControlPlaneRequests"]
-    acr["ACR<br/>ContainerRegistryLoginEvents / RepositoryEvents"]
     eg["Event Grid system topic<br/>DeliveryFailures"]
     cs["Foundry account<br/>Audit, Trace, AzureOpenAIRequestUsage<br/>(RequestResponse off: logs base64 image payloads)"]
   end
@@ -346,11 +317,9 @@ flowchart LR
   law["Log Analytics workspace log-*<br/>PerGB2018, 30-day retention, first 5 GB/month free"]
   am["Azure Monitor<br/>platform metrics automatic for all resources"]
 
-  aca --> law
   fnapp --> law
   st -->|"diagnostic settings"| law
   cosmos -->|"diagnostic settings"| law
-  acr -->|"diagnostic settings"| law
   eg -->|"diagnostic settings"| law
   cs -->|"diagnostic settings"| law
   resources -->|"platform metrics"| am
@@ -363,24 +332,24 @@ flowchart LR
 
 1. **E2E upload** ([README step 7](../README.md#7-test-end-to-end)):
    ```bash
-   curl -H "X-Upload-Token: $UPLOAD_TOKEN" -F "file=@test.jpeg" https://<uploadAppFqdn>/upload
+   curl -H "X-Upload-Token: $UPLOAD_TOKEN" -F "file=@test.jpeg" https://<functionAppName>.azurewebsites.net/api/upload
    # expect HTTP 200 + JSON {blobName, container, size, message}
-   curl -H "X-Upload-Token: wrong-token" -F "file=@test.jpeg" https://<uploadAppFqdn>/upload
+   curl -H "X-Upload-Token: wrong-token" -F "file=@test.jpeg" https://<functionAppName>.azurewebsites.net/api/upload
    # expect HTTP 401  (deliberate error for step 3)
    ```
    If the first call unexpectedly returns 401, read the current token back and retry:
    ```bash
-   az containerapp secret show --name <containerAppName> --resource-group <rg> --secret-name upload-token --query value -o tsv
+   az functionapp config appsettings list --name <functionAppName> --resource-group <rg> --query "[?name=='UPLOAD_TOKEN'].value" -o tsv
    ```
 2. **Trace every hop in the Log Analytics workspace** (see [observability diagram](diagrams/observability.mermaid)); Portal → LAW `log-*` → **Logs**, using the KQL snippets from [README step 7 → "Explore observability"](../README.md#explore-observability-azure-monitor--log-analytics):
-   - Container app: `ContainerAppConsoleLogs_CL | where ContainerAppName_s contains "ca-upload"` → the `/upload` **200 and 401**.
+   - Upload function: `AppRequests | where Name == "UploadImage"` → the `/api/upload` **200 and 401** (`ResultCode`, `Url`).
    - Function: `AppTraces | where Message contains "AnalyzeImage"` → `New blob detected(EventGrid)` + `Executed 'Functions.AnalyzeImage' (Succeeded)` + duration.
    - Storage: `StorageBlobLogs | where OperationName has "PutBlob"` → `test.jpeg` written.
    - Foundry model usage: `AzureMetrics | where ResourceProvider =~ "MICROSOFT.COGNITIVESERVICES" and MetricName in ("AzureOpenAIRequests","InputTokens","OutputTokens","TotalTokens","Latency")`; same data in the portal ai.azure.com → project → **Monitoring**.
    - Cosmos: `AzureDiagnostics | where ResourceProvider == "MICROSOFT.DOCUMENTDB" and Category == "DataPlaneRequests"`; and Portal → Cosmos → Data Explorer → `ImageAnalysis/results` → document `id=test.jpeg` with the `analysis` JSON.
-   - Metrics: any resource → **Monitor → Metrics** (function executions, ACA requests/CPU, Cosmos RU/s); the same data is in the LAW as `AzureMetrics`.
+   - Metrics: any resource → **Monitor → Metrics** (function executions, Cosmos RU/s); the same data is in the LAW as `AzureMetrics`.
 3. **Deliberate-error exercise:** using the wrong-token 401 from step 1, find the failure in logs/metrics within 5 minutes and explain the service-communication chain (who called whom, in which order, with which result code).
-4. **Cost check:** Portal → subscription → **Cost analysis**, grouped by resource: ACR Basic is the only fixed cost ($0.17/day); everything else is free at this scale (LAW 5 GB/month free, Cosmos serverless, Flex free grant, scale-to-zero ACA, model ~$0.002/image). Compare with your budget alert.
+4. **Cost check:** Portal → subscription → **Cost analysis**, grouped by resource: there is no fixed daily cost; everything is free at this scale (LAW 5 GB/month free, Cosmos serverless, Flex free grant, model ~$0.002/image). Compare with your budget alert.
 5. **Cleanup (mandatory, [README step 11](../README.md#11-cleanup-do-this-when-you-are-done)):**
    ```bash
    az group delete --name rg-clc3-<your-lastname> --yes --no-wait
@@ -394,10 +363,10 @@ flowchart LR
 1. Trace one uploaded image through all services using only logs/metrics — which table/query shows which hop?
 2. Where do you see that Event Grid delivered the BlobCreated event successfully?
 3. How many tokens did your inference consume, and where is that visible (two places)?
-4. What did the wrong-token request look like in the container app logs (status code, path, timestamp)?
+4. What did the wrong-token request look like in the `AppRequests` table (result code, URL, timestamp)?
 5. Which diagnostic-setting categories are enabled for storage vs. Cosmos vs. Foundry, and why is Foundry `RequestResponse` off? (cost: base64 image payloads)
 6. Why do platform metrics need no diagnostic setting, and what is the difference between Azure Monitor Metrics and the `AzureMetrics` table in the LAW?
-7. What is the only fixed daily cost in this architecture, and how would you verify it in Cost analysis?
+7. Which resources have a fixed daily cost in this architecture (none), and how would you verify that in Cost analysis?
 8. Why must the Cognitive Services account be purged after `az group delete` before re-deploying with the same names?
 
 ---
@@ -405,30 +374,31 @@ flowchart LR
 # Appendix A — Answer key (for the lecturer)
 
 - **P1-Q1:** Portal, Cloud Shell, CLI/PowerShell, ARM/Bicep, REST, SDKs, CI (GitHub Actions) — step 8 used CLI+Bicep (ARM engine), which is repeatable/scriptable vs. Portal clicks.
-- **P1-Q2:** deterministic per (subscription, rgName) → no collisions between students in different subscriptions; 16 hex chars because storage/ACR/Cosmos names have length limits and need lowercase alphanumerics.
+- **P1-Q2:** deterministic per (subscription, rgName) → no collisions between students in different subscriptions; 16 hex chars because storage/Cosmos names have length limits and need lowercase alphanumerics.
 - **P1-Q3:** `storage.outputs.storageAccountName` passed as `storageAccountName` param to the `functionApp` module — outputs of one module become inputs of another (chaining); `dependsOn` is for ordering without data flow (e.g. rbac needs the RG).
 - **P1-Q5:** RG → Access control (IAM) → Role assignments; roles: Storage Blob Data Owner/Contributor, AcrPull, Foundry User, Monitoring Metrics Publisher, Cosmos DB Built-in Data Contributor — all to managed-identity principals, no keys. (CLI: assignments live on the individual resources, not the RG — `az role assignment list --resource-group` alone shows only RG-scope ones.)
-- **P1-Q6:** ACR Basic $0.1666/day; everything else is consumption/free-tier at this scale.
-- **P1-Q7:** placeholder MCR image revision until the real ACR image is pushed in Phase 2.
-- **P2-Q1:** `TasksOperationsNotAllowed` on student subs; ACR Tasks need Standard/Premium. Runner-side build + `az acr login --expose-token` works on Basic.
+- **P1-Q6:** none — everything is consumption/free-tier at this scale.
+- **P1-Q7:** the Flex Consumption function app exists but has no functions until the code is published in Phase 2.
+- **P2-Q1:** Container Apps + ACR cause problems on student subscriptions (Express environments reject system-assigned identities, registry auth, ACR Tasks are blocked). An HTTP function in the existing Flex function app needs no registry/image/container environment, adds no fixed cost and reuses the function's identity and deployment pipeline.
 - **P2-Q2:** base64 tar of `~/.azure` token store (msal_token_cache.json + azureProfile.json); workflows decode it into `$HOME/.azure` on the runner and run `az account set`. Public fork → anyone with write access can read secrets via a workflow.
-- **P2-Q4:** Express environments (e.g. Azure for Students) reject managed-identity registry auth (`ExpressRegistrySystemIdentityNotSupported`), and did not accept the ACR credentials declared in the ARM request, so ACR has `adminUserEnabled: true` and the registry entry is set only by `containerapp-deploy` via `az containerapp registry set --username/--password` (Bicep always deploys the public placeholder image). `containerapp-deploy` runs automatically after every successful `infra-deploy` to restore the real image.
+- **P2-Q3:** the function app's system-assigned managed identity (Storage Blob Data Owner from `rbac.bicep`) via `DefaultAzureCredential`; the blob endpoint comes from the `AzureWebJobsStorage__blobServiceUri` app setting (no keys).
+- **P2-Q4:** the platform auth level is `ANONYMOUS` because the HTML form and curl use a shared token instead of function keys; `upload.py` checks `X-Upload-Token` (or the `token` form field) in constant time against the `UPLOAD_TOKEN` app setting, rejects everything when it is unset, and caps uploads at 10 MB (413).
 - **P2-Q5:** the blob-extension webhook endpoint is validated against the published function; key = `blobs_extension` system key from `listkeys`.
 - **P2-Q6:** Flex has no remote/Oryx build; `--build local` runs pip on the host — on macOS without the `PIP_PLATFORM=manylinux2014_x86_64 PIP_PYTHON_VERSION=3.13 PIP_ABI=cp313 PIP_ONLY_BINARY=:all:` env vars (after `rm -rf .python_packages`) it packages macOS wheels → Linux host fails with `invalid ELF header` (cryptography `_rust.abi3.so`), 0 functions loaded.
 - **P2-Q7:** gpt-5-mini (2025-08-07); gpt-4o-mini (2024-07-18) is deprecating and rejected for new deployments (validation.md).
 - **P2-Q8:** `az deployment sub show --name clc3-2026 --query properties.outputs` — GITHUB_TOKEN couldn't be granted write on repo variables reliably on fresh forks (403, validation.md C2).
-- **P3-Q1:** ContainerAppConsoleLogs_CL (200/401, field `Log_s`) → StorageBlobLogs PutBlob (`Uri`, `StatusCode`) → EG delivery seen via AppTraces "New blob detected(EventGrid)" → AppTraces "Executed 'Functions.AnalyzeImage' (Succeeded)" → model usage via `AzureMetrics` (COG provider) + Foundry portal Monitoring → DOCUMENTDB DataPlaneRequests + Data Explorer doc.
+- **P3-Q1:** AppRequests (`Name == "UploadImage"`: 200/401, `ResultCode`, `Url`) → StorageBlobLogs PutBlob (`Uri`, `StatusCode`) → EG delivery seen via AppTraces "New blob detected(EventGrid)" → AppTraces "Executed 'Functions.AnalyzeImage' (Succeeded)" → model usage via `AzureMetrics` (COG provider) + Foundry portal Monitoring → DOCUMENTDB DataPlaneRequests + Data Explorer doc.
 - **P3-Q3:** `AzureMetrics` with `ResourceProvider =~ "MICROSOFT.COGNITIVESERVICES"` (AzureOpenAIRequests/TotalTokens/Latency) + Foundry portal Monitoring.
 - **P3-Q5:** storage blob child StorageRead/Write/Delete→StorageBlobLogs; Cosmos DataPlaneRequests et al. (`statusCode_s`, `requestCharge_s`); Foundry account Audit/Trace/AzureOpenAIRequestUsage + AllMetrics, project Audit/Trace + AllMetrics — RequestResponse off: logs full payloads incl. base64 image (~1.4× upload size).
 - **P3-Q6:** platform metrics are emitted to Azure Monitor automatically (Metrics explorer, free); `AllMetrics` diagnostic settings copy them into `AzureMetrics` in the LAW.
-- **P3-Q7:** ACR Basic only; Cost analysis grouped by resource/resource group.
+- **P3-Q7:** none — no resource has a fixed daily cost; verify in Cost analysis grouped by resource/resource group.
 - **P3-Q8:** soft-delete keeps the name reserved (`FlagMustBeSetForRestore` on recreate); purge removes it.
 
 # Appendix B — Quick reference
 
 - Preflight: `bash scripts/preflight.sh` (manual fallback: `scripts/README.md`)
-- Infra deploy: [README step 4](../README.md#4-deploy-the-infrastructure) · Function: [step 5](../README.md#5-deploy-the-function-flex-consumption--python) · Container app: [step 6](../README.md#6-deploy-the-upload-container-app) · E2E: [step 7](../README.md#7-test-end-to-end) · Cleanup: [step 11](../README.md#11-cleanup-do-this-when-you-are-done)
-- Workflows: `.github/workflows/{infra-deploy,containerapp-deploy,function-deploy}.yml`
+- Infra deploy: [README step 4](../README.md#4-deploy-the-infrastructure) · Function: [step 5](../README.md#5-deploy-the-function-flex-consumption--python) · Upload endpoint: [step 6](../README.md#6-the-upload-endpoint-http-function) · E2E: [step 7](../README.md#7-test-end-to-end) · Cleanup: [step 11](../README.md#11-cleanup-do-this-when-you-are-done)
+- Workflows: `.github/workflows/{infra-deploy,function-deploy}.yml`
 - KQL snippets: [README step 7 → "Explore observability"](../README.md#explore-observability-azure-monitor--log-analytics) · Full pitfall list: `docs/validation.md`
 
 ---
@@ -445,10 +415,9 @@ The issues students hit most often in the dry run:
 | Symptom | Solution | Details |
 |---|---|---|
 | Deployment fails on **role assignments** (`RoleAssignmentExists` / AAD propagation) | Re-run the **identical** `az deployment sub create` command — propagation usually completes on retry | [README step 4](../README.md#4-deploy-the-infrastructure), validation.md |
-| Deployment fails **midway** (e.g. `AKSCapacityHeavyUsage` on the Container Apps env) | `az group delete --name <rg> --yes`, then re-run with a **fresh rgName + new deployment name** (`--name clc3-2026-r2`) in the next candidate region from preflight | [README step 4](../README.md#4-deploy-the-infrastructure), validation.md |
-| Upload returns **401** although you used the preflight token (a CI `infra-deploy` run rotated it to the `UPLOAD_TOKEN` secret) | Read the current token and retry: `az containerapp secret show --name <containerAppName> --resource-group <rg> --secret-name upload-token --query value -o tsv` | validation.md E14 |
+| Deployment fails **midway** (e.g. a regional capacity error) | `az group delete --name <rg> --yes`, then re-run with a **fresh rgName + new deployment name** (`--name clc3-2026-r2`) in the next candidate region from preflight | [README step 4](../README.md#4-deploy-the-infrastructure), validation.md |
+| Upload returns **401** although you used the preflight token (a CI `infra-deploy` run rotated it to the `UPLOAD_TOKEN` secret) | Read the current token and retry: `az functionapp config appsettings list --name <functionAppName> --resource-group <rg> --query "[?name=='UPLOAD_TOKEN'].value" -o tsv` | validation.md E14 |
 | Function app shows **0 functions** / `invalid ELF header` after publish on macOS | Use the exact command in Phase 2 step 3 (`rm -rf .python_packages` + `PIP_PLATFORM=manylinux2014_x86_64 PIP_PYTHON_VERSION=3.13 PIP_ABI=cp313 PIP_ONLY_BINARY=:all:`), then confirm `1 functions loaded` in `AppTraces` | validation.md E15 |
-| `az containerapp update --image <acr>…` fails (no registry credentials) on a manual deploy | Run `az containerapp registry set --name <containerAppName> --resource-group <rg> --server <acrLoginServer> --username <acr admin user> --password <acr admin password>` first, then `update` (Phase 2 step 5) | validation.md C1/E16 |
 | Manual `func publish` while the CI `function-deploy` run is in flight → `409 DeploymentConflictException` | Wait for the workflow run to finish, then re-run your manual publish (or vice versa) | validation.md E19 |
 | KQL error **SEM0100** on `StorageBlobLogs` | The columns are `Uri`, `StatusCode`, `CallerIpAddress` — **not** `Uri_s`/`StatusCode_d`/`CallerIpAddress_s` | validation.md E17 |
 | Event Grid query returns **nothing on success** | Expected: the system topic logs only `DeliveryFailures`. A successful delivery is visible via `AppTraces \| where Message contains "New blob detected(EventGrid)"` | validation.md E18 |

@@ -3,14 +3,12 @@
 // resource into the Log Analytics workspace, so students can explore the whole
 // pipeline in one place with Azure native tooling:
 //   portal -> Log Analytics workspace -> Logs   (KQL, e.g. AzureDiagnostics,
-//        ContainerAppConsoleLogs_CL, AppTraces, ...)
+//        AppTraces, AppRequests, StorageBlobLogs, ...)
 //   portal -> Azure Monitor -> Metrics          (platform metrics are automatic;
 //        we also copy AllMetrics into the workspace)
 //
 // Already covered WITHOUT diagnostic settings (not repeated here):
-//   - ACA environment logs: appLogsConfiguration.destination='log-analytics'
-//     in containerapp.bicep -> ContainerApp* tables in the workspace
-//   - Function worker telemetry: workspace-based App Insights
+//   - Function worker + upload endpoint telemetry: workspace-based App Insights
 //     (APPLICATIONINSIGHTS_CONNECTION_STRING + AAD) -> AppTraces/AppRequests
 //
 // Auth: the workspace keeps local auth enabled (shared keys), so workspaceId-
@@ -44,7 +42,6 @@ param workspaceId string
 param storageAccountName string
 param systemTopicName string
 param cosmosAccountName string
-param acrName string
 param foundryAccountName string
 param foundryProjectName string
 param functionAppName string
@@ -67,10 +64,6 @@ resource systemTopic 'Microsoft.EventGrid/systemTopics@2025-02-15' existing = {
 
 resource cosmos 'Microsoft.DocumentDB/databaseAccounts@2025-04-15' existing = {
   name: cosmosAccountName
-}
-
-resource acr 'Microsoft.ContainerRegistry/registries@2025-11-01' existing = {
-  name: acrName
 }
 
 resource foundry 'Microsoft.CognitiveServices/accounts@2025-06-01' existing = {
@@ -144,21 +137,6 @@ resource dsCosmos 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
       { category: 'PartitionKeyStatistics', enabled: true }
       { category: 'PartitionKeyRUConsumption', enabled: true }
       { category: 'ControlPlaneRequests', enabled: true }
-    ]
-    metrics: [
-      { category: 'AllMetrics', enabled: true }
-    ]
-  }
-}
-
-resource dsAcr 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
-  name: 'to-log-analytics'
-  scope: acr
-  properties: {
-    workspaceId: workspaceId
-    logs: [
-      { category: 'ContainerRegistryLoginEvents', enabled: true }
-      { category: 'ContainerRegistryRepositoryEvents', enabled: true }
     ]
     metrics: [
       { category: 'AllMetrics', enabled: true }

@@ -1,6 +1,8 @@
 // Azure Functions app on the FLEX CONSUMPTION plan (FC1) — Python 3.13, system
-// assigned identity. Hosts the single function 'AnalyzeImage':
-//   blob trigger (Event Grid source) -> Foundry SDK -> Cosmos DB output binding
+// assigned identity. Hosts:
+//   - 'AnalyzeImage': blob trigger (Event Grid source) -> Foundry SDK -> Cosmos DB output binding
+//   - 'UploadImage' / 'UploadForm' / 'Health': HTTP upload endpoint that writes the image to
+//     the blob container (managed identity, Storage Blob Data Owner)
 //
 // NOTE: the Event Grid event subscription that feeds the blob trigger is NOT
 // created here — the webhook endpoint is validated against the function, which
@@ -23,6 +25,10 @@ param appInsightsConnectionString string // embeds the App Insights instrumentat
 param foundryProjectEndpoint string
 param modelDeploymentName string
 param cosmosAccountEndpoint string
+
+@description('Shared token required in the X-Upload-Token header of POST /api/upload (UPLOAD_TOKEN app setting).')
+@secure()
+param uploadToken string
 
 var planName = 'asp-${nameSuffix}'
 var functionAppName = 'func-${nameSuffix}'
@@ -92,6 +98,11 @@ resource site 'Microsoft.Web/sites@2025-03-01' = {
           name: 'COSMOS_CONNECTION__credential'
           value: 'managedidentity'
         }
+        // Upload endpoint (src/image-analysis-function/upload.py): shared token checked in code
+        {
+          name: 'UPLOAD_TOKEN'
+          value: uploadToken
+        }
         // Application Insights with Entra ID auth
         {
           name: 'APPLICATIONINSIGHTS_CONNECTION_STRING'
@@ -129,4 +140,5 @@ resource site 'Microsoft.Web/sites@2025-03-01' = {
 output name string = site.name
 output id string = site.id
 output principalId string = site.identity.principalId
+output defaultHostName string = site.properties.defaultHostName
 output functionName string = functionName

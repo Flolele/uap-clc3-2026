@@ -1,11 +1,11 @@
-# uap-clc3-2026 — Image analysis with Azure AI Foundry, Flex Consumption Functions and Container Apps
+# uap-clc3-2026 — Image analysis with Azure AI Foundry and Flex Consumption Functions
 
 Hands-on exercise for the 3rd-semester master course (UAP/CLC3).
 
 You will deploy a small serverless pipeline:
 
 ```
-you ──POST image──▶ Container App (upload) ──▶ Blob Storage ('imageanalysis')
+you ──POST image──▶ HTTP Function 'UploadImage' ──▶ Blob Storage ('imageanalysis')
                                                           │ BlobCreated event (Event Grid)
                                                           ▼
                                         Flex Consumption Function 'AnalyzeImage'
@@ -15,7 +15,9 @@ you ──POST image──▶ Container App (upload) ──▶ Blob Storage ('im
                                         Cosmos DB 'ImageAnalysis' / 'results'
 ```
 
-* **Upload** happens in an **Azure Container App** (FastAPI), authenticated with a managed identity.
+* **Upload** happens in an **HTTP-triggered function** (`UploadImage`) in the same Flex Consumption
+  function app. It is protected by a shared upload token and writes the blob with the function's
+  **managed identity**.
 * **Analysis** happens in an **Azure Function on the Flex Consumption plan** (Python 3.13): the uploaded
   blob is the **input binding** (blob trigger with Event Grid source), the image is sent to a
   **Microsoft Foundry** project via the **Foundry SDK** (`azure-ai-projects`), and the JSON result is
@@ -78,8 +80,10 @@ Use `--skip-gh` to run only the region/quota checks; the manual equivalent is in
 If the script cannot run a check automatically, it prints the manual step — the authoritative manual
 instructions are in [`scripts/README.md`](scripts/README.md):
 
-1. **Allowed regions:** portal → Subscriptions → your subscription → **Policies** → **Assignments** →
-   *Allowed resource deployment regions* → read `listOfAllowedLocations`.
+1. **Allowed regions:** the script reads the Azure Policy *Allowed resource deployment regions* first and only
+   suggests regions from it. If it cannot read it, it stops; read the list in the portal (**Policy** →
+   **Assignments** → *Allowed resource deployment regions* → **Allowed locations**) and run
+   `bash scripts/preflight.sh --allowed-regions region1,region2`.
 2. **Service regions:** `az functionapp list-flexconsumption-locations`, `az provider show ...` (see script).
 3. **Model quota (gpt-5-mini TPM):** Foundry portal https://ai.azure.com → **Management center** → **Quota**,
    or CLI `az cognitiveservices usage list --location <region>`. If quota is **0 TPM**: request an increase
@@ -87,8 +91,8 @@ instructions are in [`scripts/README.md`](scripts/README.md):
    (commonly `swedencentral`, `francecentral`, `eastus2`).
 
 > Keep the **`RECOMMENDED LOCATION`** from the script — you need it in step 4.
-> If Container Apps environment creation later fails with `AKSCapacityHeavyUsage`, re-run the deployment
-> in the next candidate region from the script output.
+> If the deployment later fails with a regional capacity error, re-run it in the next candidate region
+> from the script output.
 
 ### Set a budget alert (free) — before deploying anything
 
@@ -120,7 +124,8 @@ cannot be created.
 ```bash
 # run from the REPO ROOT
 # use the UPLOAD_TOKEN printed by preflight.sh step 6 (it is also stored as the
-# UPLOAD_TOKEN repo secret so CI redeploys keep it stable); or generate your own:
+# UPLOAD_TOKEN repo secret so CI redeploys keep it stable); or generate your own.
+# It becomes the UPLOAD_TOKEN app setting of the function app (see step 6):
 #   UPLOAD_TOKEN=$(openssl rand -hex 16); echo "your upload token: $UPLOAD_TOKEN"
 az deployment sub create \
   --name clc3-2026 \
@@ -131,24 +136,24 @@ az deployment sub create \
 
 (The token is a `@secure()` parameter, so it is not stored in the deployment history. If you omit it, a
 random one is generated per deployment and you can read it back with
-`az containerapp secret show --name <containerAppName> --resource-group <rg> --secret-name upload-token --query value -o tsv`.)
+`az functionapp config appsettings list --name <functionAppName> --resource-group <rg> --query "[?name=='UPLOAD_TOKEN'].value" -o tsv`.)
 
 * Use your **lastname** in the resource group name to avoid collisions with other students.
 * If the deployment fails on **role assignments** (AAD propagation delay), simply **re-run the exact same
   command**.
-* If the deployment fails **midway** (e.g. `AKSCapacityHeavyUsage`): a resource group's location is
+* If the deployment fails **midway** (e.g. a regional capacity error): a resource group's location is
   immutable — first `az group delete --name <rgName> --yes`, then re-run with a **fresh rgName and a new
   deployment name** (`--name clc3-2026-r2`) in the next candidate region from `scripts/preflight.sh`.
-* The deployment prints outputs at the end: `resourceGroupName`, `functionAppName`, `uploadAppFqdn`,
-  `foundryProjectEndpoint`, `cosmosAccountEndpoint`, `storageAccountName`, `imageContainerName`,
-  `acrName`, `acrLoginServer`, `containerAppName`, ... Save them — steps 5–7 use them.
+* The deployment prints outputs at the end: `resourceGroupName`, `functionAppName`, `uploadUrl`,
+  `foundryProjectEndpoint`, `cosmosAccountEndpoint`, `storageAccountName`, `imageContainerName`, ...
+  Save them — steps 5–7 use them.
 
 What gets created (all in one resource group, one region): Log Analytics + App Insights, a GPv2 storage
 account with the `imageanalysis` container and an Event Grid system topic, a **Foundry resource
 (AIServices) with project `clc3-project` and a `gpt-5-mini` deployment**, a **serverless Cosmos DB**
 (database `ImageAnalysis`, container `results`, partition key `/filename`), a **Flex Consumption
-function app** (`func-...`), a **Container Apps environment + ACR + upload app** (placeholder image
-listening on 8080), and all RBAC role assignments. The Event Grid **subscription** to the function is
+function app** (`func-...`, hosting both the analysis function and the upload endpoint), and all RBAC
+role assignments. The Event Grid **subscription** to the function is
 created in step 5 (after the code is published — the webhook endpoint is validated against the function).
 
 ## 5. Deploy the function (Flex Consumption — Python)
@@ -205,48 +210,34 @@ az eventgrid event-subscription create \
 returns an empty key, wait and re-run it. If the subscription already exists with an old endpoint,
 delete it first: `az eventgrid event-subscription delete --source-resource-id <storage-id> --name sub-$APP-AnalyzeImage`.)
 
-## 6. Deploy the upload Container App
+## 6. The upload endpoint (HTTP function)
 
-Build the image **locally with Docker** and push it to your ACR. Do NOT use `az acr build` — ACR Tasks
-are blocked on Azure for Students subscriptions (`TasksOperationsNotAllowed`) and need Standard/Premium
-SKUs. `docker push` with an Azure AD token works on the Basic SKU:
+The upload endpoint is part of the function app you published in step 5 — there is **no separate
+container, registry or image** to build. `src/image-analysis-function/upload.py` registers three
+anonymous-auth HTTP functions (the shared token is checked in code):
 
-```bash
-ACR=<acrName>            # from step 4 outputs
-SERVER=<acrLoginServer>
-TOKEN=$(az acr login --name "$ACR" --expose-token --query accessToken -o tsv)
-echo "$TOKEN" | docker login "$SERVER" -u 00000000-0000-0000-0000-000000000000 --password-stdin
-docker build --platform linux/amd64 -t "$SERVER/upload-app:latest" -f src/upload-app/Dockerfile src/upload-app
-docker push "$SERVER/upload-app:latest"
-# pull auth uses the ACR admin user (Express environments, e.g. Azure for Students, reject
-# managed-identity registry auth); Bicep does not configure it, so set it here:
-az containerapp registry set --name <containerAppName> --resource-group rg-clc3-<your-lastname> \
-  --server "$SERVER" \
-  --username "$(az acr credential show -n "$ACR" --query username -o tsv)" \
-  --password "$(az acr credential show -n "$ACR" --query 'passwords[0].value' -o tsv)"
-az containerapp update --name <containerAppName> --resource-group rg-clc3-<your-lastname> \
-  --image "$SERVER/upload-app:latest"
-```
+| Route | Function | Purpose |
+|---|---|---|
+| `GET /api/upload` | `UploadForm` | HTML upload form |
+| `POST /api/upload` | `UploadImage` | multipart upload (`file` field), writes the blob |
+| `GET /api/health` | `Health` | liveness probe |
 
-> **macOS gotcha (Apple Silicon):** always pass `--platform linux/amd64` to `docker build`.
-> Container Apps run on linux/amd64 nodes; pushing an arm64-only image succeeds, but the revision
-> then fails with `ImagePullBackOff` / "no matching manifest … not found" (verified live).
-
-(The CI workflow tags the image with the commit SHA **and** `latest`. An infra redeploy resets the app to
-the placeholder image, so `containerapp-deploy` runs automatically after every successful `infra-deploy`
-and puts the real image back.)
+Find the URL with the `uploadUrl` deployment output (or `https://<functionAppName>.azurewebsites.net/api/upload`).
+The function writes the blob with its **system-assigned managed identity** (Storage Blob Data Owner,
+no keys), and the token comes from the `UPLOAD_TOKEN` app setting (set from the `uploadToken` parameter
+in step 4). Quick check after publishing: `curl https://<functionAppName>.azurewebsites.net/api/health`.
 
 ## 7. Test end-to-end
 
-The upload endpoint is protected by a shared token (the app has public ingress, so anonymous uploads
+The upload endpoint is protected by a shared token (the endpoint is public, so anonymous uploads
 would trigger billable AI calls). Use the `$UPLOAD_TOKEN` you chose in step 4 (or read the current one
-back with `az containerapp secret show --name <containerAppName> --resource-group <rg> --secret-name upload-token --query value -o tsv`):
+back with `az functionapp config appsettings list --name <functionAppName> --resource-group <rg> --query "[?name=='UPLOAD_TOKEN'].value" -o tsv`):
 
 ```bash
-curl -H "X-Upload-Token: $UPLOAD_TOKEN" -F "file=@test.jpeg" https://<uploadAppFqdn>/upload
+curl -H "X-Upload-Token: $UPLOAD_TOKEN" -F "file=@test.jpeg" https://<functionAppName>.azurewebsites.net/api/upload
 ```
 
-(or use the HTML form at `https://<uploadAppFqdn>/` — it asks for the token — or Postman.
+(or use the HTML form at `https://<functionAppName>.azurewebsites.net/api/upload` — it asks for the token — or Postman.
 Uploads are limited to 10 MB; larger files get a `413`.)
 
 Then verify:
@@ -262,9 +253,9 @@ Then verify:
 See the [observability diagram](docs/diagrams/observability.mermaid).
 
 Every resource ships its logs and metrics to the single Log Analytics workspace (`log-<suffix>`)
-created by the deployment — ACA environment logs and App Insights (function telemetry) were
-already routed there by the bicep; `infrastructure/modules/diagnostics.bicep` adds diagnostic
-settings for storage, Event Grid, Cosmos DB, ACR, the Foundry account and the function app host.
+created by the deployment — App Insights (function and upload-endpoint telemetry) was already
+routed there by the bicep; `infrastructure/modules/diagnostics.bicep` adds diagnostic settings for
+storage, Event Grid, Cosmos DB, the Foundry account and the function app host.
 
 Open **portal → Log Analytics workspaces → `log-<suffix>` → Logs** and try:
 
@@ -273,11 +264,10 @@ let Start = ago(1h);
 let End   = now();
 union withsource=SourceTable
 (
-    ContainerAppConsoleLogs_CL
+    AppRequests
     | where TimeGenerated between (Start .. End)
-    | where ContainerAppName_s == "ca-upload-kjqsqlrmoxvqs"
-    | where Log_s has "POST /upload"
-    | project TimeGenerated, Stage="1. upload app", Operation="POST /upload", ResultCode="", Details=Log_s
+    | where Name == "UploadImage"
+    | project TimeGenerated, Stage="1. upload function", Operation=Name, ResultCode=tostring(ResultCode), Details=Url
 ),
 (
     StorageBlobLogs
@@ -322,16 +312,14 @@ the workspace via the `AllMetrics` diagnostic category, queryable as `AzureMetri
 
 See the [CI/CD diagram](docs/diagrams/cicd.mermaid).
 
-The workflows in `.github/workflows/` deploy infra, function and container app on push to `main`:
+The workflows in `.github/workflows/` deploy infra and the function app (analysis + upload endpoint) on push to `main`:
 
-* `infra-deploy.yml` — Bicep at subscription scope. The other workflows read the resource names
-  (`functionAppName`, `storageAccountName`, `imageContainerName`, `acrName`, `containerAppName`)
-  directly from the deployment outputs via `az deployment sub show`, so no extra repo variables
-  are needed.
-* `containerapp-deploy.yml` — builds the upload-app image **on the runner** and pushes it to your ACR
-  (`az acr build` is not used: ACR Tasks are blocked on student subscriptions), then updates the Container App.
-* `function-deploy.yml` — `func azure functionapp publish --build local` (Flex has no remote build) and
-  creates/updates the Event Grid blob webhook subscription.
+* `infra-deploy.yml` — Bicep at subscription scope. The function workflow reads the resource names
+  (`functionAppName`, `storageAccountName`, `imageContainerName`) directly from the deployment outputs
+  via `az deployment sub show`, so no extra repo variables are needed.
+* `function-deploy.yml` — `func azure functionapp publish --build local` (Flex has no remote build),
+  smoke-tests `GET /api/health` (the upload endpoint ships in the same app) and creates/updates the
+  Event Grid blob webhook subscription.
 
 **Authentication:** students cannot create service principals in the FH OOe tenant (app registration is
 disabled — verified with `az ad app create`: "Insufficient privileges"). Therefore `preflight.sh` step 6
@@ -352,15 +340,13 @@ repo **secret `AZURE_CLI_TOKENS`**; each workflow decodes it into `$HOME/.azure`
 
 | Component | Cost driver | Expected |
 |---|---|---|
-| ACR (Basic) | **$0.17/day** — the only fixed cost | ~$2.50 for 2 weeks, ~$5/month |
-| Container App | free grant (180k vCPU-s, 360k GiB-s, 2M requests/month); scales to zero | ≈ $0 |
-| Flex Consumption function | free grant (250k executions + 100k GB-s/month) | ≈ $0 |
+| Flex Consumption function (analysis + upload endpoint) | free grant (250k executions + 100k GB-s/month) | ≈ $0 |
 | gpt-5-mini | ~$0.25/1M input + ~$2.00/1M output tokens | ≈ **$0.002 per image** |
 | Cosmos DB (serverless) | $0.25 per million RUs | ≈ $0 |
 | Storage / Event Grid / logs | pennies; first 100k events + 5 GB logs free | ≈ $0 |
 
-**Total: ≈ $3 if you delete the resource group after the exercise; ≈ $20–25 worst case if you leave it
-running all semester** — well below your credit. The budget alert from step 3 emails you at 80%.
+**Total: a few dollars at most — there is no daily-rated resource any more (no registry or container
+environment); the cost is dominated by model tokens.** Well below your credit. The budget alert from step 3 emails you at 80%.
 
 ## 10. Troubleshooting
 
@@ -370,10 +356,7 @@ running all semester** — well below your credit. The budget alert from step 3 
   `/runtime/webhooks/blobs?functionName=Host.Functions.AnalyzeImage&code=<blobs_extension key>`
   (re-create it with the command in step 5 if missing). On Flex Consumption the blob trigger *requires*
   the Event Grid source (polling is not supported).
-* **401 from /upload** → you forgot the `X-Upload-Token` header (see step 7).
-* **`AKSCapacityHeavyUsage` when deploying** → the region is out of Container Apps capacity; delete the
-  partial resource group, then re-run `az deployment sub create` with a fresh rgName/deployment name in
-  the next candidate region from `scripts/preflight.sh`.
+* **401 from /api/upload** → you forgot the `X-Upload-Token` header (see step 7).
 * **Model deployment fails / quota 0 TPM** → see step 3; request quota increase or switch region/model
   (`modelName`/`modelVersion` params in `infrastructure/main.bicep`).
 * **Role assignment errors right after deployment** → re-run the deployment (AAD propagation delay).
@@ -388,7 +371,7 @@ running all semester** — well below your credit. The budget alert from step 3 
 az group delete --name rg-clc3-<your-lastname> --yes --no-wait
 ```
 
-This removes everything including the ACR (the only daily-rated resource). Remember to purge
+This removes everything. Remember to purge
 soft-deleted Cognitive Services accounts afterwards (see troubleshooting) if you want to re-use the names.
 
 ## 12. Repo layout
@@ -403,7 +386,7 @@ soft-deleted Cognitive Services accounts afterwards (see troubleshooting) if you
 │   └── observability.mermaid      all resources -> Log Analytics / Azure Monitor
 ├── scripts/preflight.sh           Step 0: allowed regions + quotas (see scripts/README.md)
 ├── infrastructure/main.bicep      subscription-scope deployment + modules/
-├── src/upload-app/                Container App (FastAPI) — image upload
-├── src/image-analysis-function/   Flex Consumption function (blob trigger → Foundry SDK → Cosmos output)
-└── .github/workflows/             infra-deploy / function-deploy / containerapp-deploy
+├── src/image-analysis-function/   Flex Consumption functions: upload.py (HTTP upload) + function_app.py
+│                                  (blob trigger → Foundry SDK → Cosmos output)
+└── .github/workflows/             infra-deploy / function-deploy
 ```

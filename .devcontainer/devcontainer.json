@@ -14,7 +14,6 @@
         "ms-python.python",
         "ms-python.vscode-pylance",
         "ms-azuretools.vscode-azurefunctions",
-        "ms-azuretools.vscode-azurecontainerapps",
         "ms-azuretools.vscode-bicep",
         "ms-azuretools.vscode-docker",
         "GitHub.vscode-github-actions"
@@ -25,6 +24,6 @@
       }
     }
   },
-  "postCreateCommand": "python3 -m pip install --user --upgrade pip && python3 -m pip install --user -r src/upload-app/requirements.txt -r src/image-analysis-function/requirements-dev.txt 2>/dev/null || true",
+  "postCreateCommand": "python3 -m pip install --user --upgrade pip && python3 -m pip install --user -r src/image-analysis-function/requirements-dev.txt 2>/dev/null || true",
   "remoteUser": "root"
 }

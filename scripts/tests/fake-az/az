@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Minimal fake `az` for scripts/tests/test-policy-regions.sh.
+#   FAKE_AZ_LIST=<file>   response of `az policy assignment list`
+#   FAKE_AZ_LIST_FAIL=1   make `list` fail (permissions, CLI too old, ...)
+#   FAKE_AZ_SHOW_DIR=<d>  `az policy assignment show --name N` prints <d>/N.json (else fails)
+#   FAKE_AZ_NO_STRICT_FLAG=1  reject --disable-scope-strict-match (old CLI)
+#   FAKE_AZ_LOCATIONS=<file>  `az account list-locations` output (preflight smoke test)
+if [ "$1 $2 $3" = "policy assignment list" ]; then
+  [ "${FAKE_AZ_LIST_FAIL:-0}" = "1" ] && { echo "AuthorizationFailed" >&2; exit 1; }
+  case " $* " in *" --disable-scope-strict-match "*)
+    [ "${FAKE_AZ_NO_STRICT_FLAG:-0}" = "1" ] && { echo "unrecognized arguments: --disable-scope-strict-match" >&2; exit 2; };;
+  esac
+  cat "$FAKE_AZ_LIST"; exit 0
+fi
+if [ "$1 $2 $3" = "policy assignment show" ]; then
+  name=""; while [ $# -gt 0 ]; do [ "$1" = "--name" ] && name="$2"; shift; done
+  f="${FAKE_AZ_SHOW_DIR:-/nonexistent}/$name.json"
+  [ -f "$f" ] && { cat "$f"; exit 0; } || exit 1
+fi
+case "$1 $2" in
+  "account show")
+    case " $* " in *" id "*) echo "${FAKE_AZ_SUB:-00000000-0000-0000-0000-000000000001}";; *" name "*) echo "fake-sub";;
+      *) echo '{"id":"00000000-0000-0000-0000-000000000001","name":"fake-sub"}';; esac; exit 0 ;;
+  "account list-locations") cat "$FAKE_AZ_LOCATIONS"; exit 0 ;;
+  "provider show") case " $* " in *registrationState*) echo Registered;; *) echo '{"resourceTypes":[]}';; esac; exit 0 ;;
+esac
+echo "fake az: unsupported: $*" >&2; exit 99

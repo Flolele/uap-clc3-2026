@@ -1,5 +1,5 @@
-# Builds and deploys the Flex Consumption Python function to the function app
-# created by infra-deploy. Flex Consumption has NO remote build, so the package
+# Builds and deploys the Flex Consumption Python functions (blob-triggered
+# AnalyzeImage + the HTTP upload endpoint) to the function app created by infra-deploy. Flex Consumption has NO remote build, so the package
 # is built on the runner (--build local, Python 3.13 — no macOS-wheel issue).
 #
 # Auth: the student's az CLI token store as repo secret AZURE_CLI_TOKENS
@@ -81,6 +81,16 @@ jobs:
         # --python: pin the worker language explicitly (func's auto-detection
         # failed on the runner with "Can't determine project language")
         run: func azure functionapp publish "${{ steps.infra.outputs.FUNCTION_APP_NAME }}" --python --build local
+
+      # Smoke test: the upload endpoint ships in the same function app
+      - name: Smoke test the upload endpoint (GET /api/health)
+        run: |
+          HOST="$(az functionapp show --name "${{ steps.infra.outputs.FUNCTION_APP_NAME }}" --resource-group "${{ vars.RESOURCE_GROUP }}" --query properties.defaultHostName -o tsv)"
+          for i in $(seq 1 10); do
+            if curl -fsS "https://$HOST/api/health"; then echo; echo "upload endpoint is up: https://$HOST/api/upload"; exit 0; fi
+            echo "health check failed (attempt $i), waiting 15s ..."; sleep 15
+          done
+          echo "::error::https://$HOST/api/health did not become healthy"; exit 1
 
       # The Event-Grid-sourced BLOB trigger receives events at the blob
       # extension webhook (NOT an azurefunction endpoint — that is only for
