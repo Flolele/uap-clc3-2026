@@ -17,8 +17,7 @@ flowchart LR
   subgraph actions["GitHub Actions (ubuntu-latest)"]
     login["Login step: decode AZURE_CLI_TOKENS<br/>into $HOME/.azure, az account set"]
     infra["infra-deploy.yml<br/>az deployment sub create (Bicep, subscription scope)"]
-    caDeploy["containerapp-deploy.yml<br/>docker build + push to ACR (runner-side),<br/>az containerapp registry set + update"]
-    fnDeploy["function-deploy.yml<br/>func publish --python --build local,<br/>Event Grid webhook subscription"]
+    fnDeploy["function-deploy.yml<br/>func publish --python --build local<br/>(analysis + upload endpoint), health check,<br/>Event Grid webhook subscription"]
   end
 
   subgraph azure["Azure subscription (student's own)"]
@@ -31,7 +30,5 @@ flowchart LR
   push --> login
   login --> infra
   infra --> resources
-  infra -->|"resource names read back via<br/>az deployment sub show outputs"| caDeploy
   infra --> fnDeploy
-  caDeploy --> resources
   fnDeploy --> resources

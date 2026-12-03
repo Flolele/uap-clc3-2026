@@ -8,11 +8,11 @@
 //   - Storage account (GPv2) with 'imageanalysis' container + Event Grid topic
 //   - Microsoft Foundry resource (AIServices) + project + gpt-5-mini deployment
 //   - Cosmos DB for NoSQL (serverless) — database ImageAnalysis / container results
-//   - Azure Functions app on the Flex Consumption plan (FC1) with system identity
+//   - Azure Functions app on the Flex Consumption plan (FC1) with system identity —
+//     hosts BOTH the blob-triggered 'AnalyzeImage' and the HTTP upload endpoint
 //     (the Event Grid subscription -> function 'AnalyzeImage' is created AFTER the
 //      function code is published — see .github/workflows/function-deploy.yml —
 //      because the webhook endpoint is validated against the published function)
-//   - Container Apps environment + ACR + upload app (image placeholder)
 //   - All RBAC role assignments (managed identities only, no keys in code)
 //
 // Usage (from the repo root):
@@ -48,10 +48,7 @@ param modelCapacity int = 1
 @description('Name of the model deployment inside Foundry (used as the model name in SDK calls).')
 param modelDeploymentName string = 'gpt-5-mini'
 
-@description('Upload-app container image. Default = public MCR placeholder (pullable; unhealthy until replaced). Keep the default: the app has no ACR credentials in Bicep, so a private ACR image would fail to pull. containerapp-deploy.yml re-applies the real image after every infra-deploy.')
-param uploadAppImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
-
-@description('Shared token for the upload endpoint (X-Upload-Token header). Pass your own (openssl rand -hex 16) so it survives infra redeploys; otherwise a random GUID is used per deployment and must be re-read via "az containerapp secret show".')
+@description('Shared token for the upload endpoint (X-Upload-Token header), stored as the UPLOAD_TOKEN function app setting. Pass your own (openssl rand -hex 16) so it survives infra redeploys; otherwise a random GUID is used per deployment and must be re-read via "az functionapp config appsettings list".')
 @secure()
 param uploadToken string = newGuid()
 
@@ -141,22 +138,6 @@ module functionApp 'modules/function.bicep' = {
     foundryProjectEndpoint: foundry.outputs.projectEndpoint
     modelDeploymentName: modelDeploymentName
     cosmosAccountEndpoint: cosmos.outputs.accountEndpoint
-  }
-}
-
-module containerApp 'modules/containerapp.bicep' = {
-  name: '${deploymentName}-containerapp'
-  scope: resourceGroup(rgName)
-  dependsOn: [rg]
-  params: {
-    location: location
-    nameSuffix: nameSuffix
-    tags: tags
-    workspaceCustomerId: monitoring.outputs.workspaceCustomerId
-    workspaceSharedKey: monitoring.outputs.workspaceSharedKey
-    storageAccountName: storage.outputs.storageAccountName
-    imageContainerName: storage.outputs.imageContainerName
-    uploadAppImage: uploadAppImage
     uploadToken: uploadToken
   }
 }
@@ -170,7 +151,6 @@ module rbac 'modules/rbac.bicep' = {
   dependsOn: [rg]
   params: {
     storageAccountName: storage.outputs.storageAccountName
-    acrName: containerApp.outputs.acrName
     appInsightsName: monitoring.outputs.appInsightsName
     foundryAccountName: foundry.outputs.accountName
     foundryProjectName: foundry.outputs.projectName
@@ -192,9 +172,8 @@ module cosmosRbac 'modules/cosmosdb-rbac.bicep' = {
 
 // -----------------------------------------------------------------------------
 // Observability — diagnostic settings routing resource logs + metrics of every
-// exercise resource into the Log Analytics workspace (ACA env logs and App
-// Insights telemetry already land there via appLogsConfiguration /
-// workspace-based App Insights). See modules/diagnostics.bicep.
+// exercise resource into the Log Analytics workspace (App Insights telemetry
+// already lands there via the workspace-based App Insights). See modules/diagnostics.bicep.
 // -----------------------------------------------------------------------------
 module diagnostics 'modules/diagnostics.bicep' = {
   name: '${deploymentName}-diagnostics'
@@ -205,7 +184,6 @@ module diagnostics 'modules/diagnostics.bicep' = {
     storageAccountName: storage.outputs.storageAccountName
     systemTopicName: storage.outputs.systemTopicName
     cosmosAccountName: cosmos.outputs.accountName
-    acrName: containerApp.outputs.acrName
     foundryAccountName: foundry.outputs.accountName
     foundryProjectName: foundry.outputs.projectName
     functionAppName: functionApp.outputs.name
@@ -214,7 +192,7 @@ module diagnostics 'modules/diagnostics.bicep' = {
 
 output resourceGroupName string = rgName
 output functionAppName string = functionApp.outputs.name
-output uploadAppFqdn string = containerApp.outputs.fqdn
+output uploadUrl string = 'https://${functionApp.outputs.defaultHostName}/api/upload'
 output foundryProjectEndpoint string = foundry.outputs.projectEndpoint
 output modelDeploymentName string = modelDeploymentName
 output cosmosAccountEndpoint string = cosmos.outputs.accountEndpoint
@@ -222,10 +200,7 @@ output cosmosDatabaseName string = cosmos.outputs.databaseName
 output cosmosContainerName string = cosmos.outputs.containerName
 output storageAccountName string = storage.outputs.storageAccountName
 output imageContainerName string = storage.outputs.imageContainerName
-output acrLoginServer string = containerApp.outputs.acrLoginServer
-output acrName string = containerApp.outputs.acrName
-output containerAppName string = containerApp.outputs.name
 // NOTE: no output for uploadToken — @secure() output values are stripped from
 // deployment history and NOT retrievable afterwards (verified empirically).
 // Students pass the token explicitly at deploy time (see README step 4) or read
-// it back with: az containerapp secret show -n <app> -g <rg> --secret-name upload-token
+// it back with: az functionapp config appsettings list -n <functionApp> -g <rg> --query "[?name=='UPLOAD_TOKEN'].value" -o tsv

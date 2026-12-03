@@ -11,8 +11,7 @@ flowchart TB
     sto["storage.bicep<br/>GPv2 storage + 'imageanalysis' container<br/>+ Event Grid system topic"]
     fnd["foundry.bicep<br/>AIServices account + project + gpt-5-mini deployment"]
     cos["cosmosdb.bicep<br/>serverless Cosmos DB: ImageAnalysis/results"]
-    fnm["function.bicep<br/>Flex Consumption plan + function app (system identity)"]
-    cam["containerapp.bicep<br/>ACA env (LA-backed) + ACR (Basic) + upload app"]
+    fnm["function.bicep<br/>Flex Consumption plan + function app (system identity)<br/>AnalyzeImage + HTTP upload endpoint"]
     rbac["rbac.bicep + cosmosdb-rbac.bicep<br/>role assignments (managed identities only)"]
     diag["diagnostics.bicep<br/>diagnostic settings -> LA workspace"]
   end
@@ -22,9 +21,7 @@ flowchart TB
   main --> fnd
   main --> cos
   main --> fnm
-  main --> cam
   main --> rbac
   main --> diag
   rbac -.->|"needs principalIds"| fnm
-  rbac -.-> cam
   diag -.->|"needs resources + workspace"| mon

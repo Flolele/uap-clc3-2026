@@ -31,8 +31,10 @@ import azure.functions as func
 import azurefunctions.extensions.bindings.blob as blob_ext
 from azure.ai.projects import AIProjectClient
 from azure.identity import DefaultAzureCredential
+from upload import bp as upload_bp
 
 app = func.FunctionApp()
+app.register_functions(upload_bp)  # HTTP upload endpoint (upload.py)
 
 IMAGE_CONTAINER = os.getenv("IMAGE_CONTAINER_NAME", "imageanalysis")
 COSMOS_DATABASE = os.getenv("COSMOS_DATABASE_NAME", "ImageAnalysis")

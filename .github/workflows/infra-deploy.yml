@@ -10,13 +10,15 @@
 #   Secret   UPLOAD_TOKEN         optional — keeps the upload token stable across redeploys
 #   Variable AZURE_SUBSCRIPTION_ID, AZURE_TENANT_ID, RESOURCE_GROUP, LOCATION, DEPLOYMENT_NAME
 #
-# The resource names in the deployment outputs (function app, storage, ACR,
-# container app, image container) are NOT written to repo variables by CI —
-# the containerapp/function deploy workflows read them straight from
-# 'az deployment sub show' (they already authenticate with the student token).
-# The template always deploys the public placeholder image (the app has no ACR
-# credentials in Bicep). containerapp-deploy runs automatically after every
-# successful infra-deploy (workflow_run) to push/apply the real image again.
+# The resource names in the deployment outputs (function app, storage, image
+# container) are NOT written to repo variables by CI — the function-deploy
+# workflow reads them straight from 'az deployment sub show' (it already
+# authenticates with the student token).
+#
+# The infrastructure contains no container registry / container app: the upload
+# endpoint is an HTTP function inside the function app
+# (src/image-analysis-function/upload.py). UPLOAD_TOKEN becomes the function
+# app's UPLOAD_TOKEN app setting.
 
 name: infra-deploy
 
@@ -66,8 +68,3 @@ jobs:
           az deployment sub show \
             --name "${{ vars.DEPLOYMENT_NAME || 'clc3-2026' }}" \
             --query properties.outputs -o json
-
-      # Resource names are read from these outputs by the containerapp/function
-      # deploy workflows via 'az deployment sub show' (see their "Resolve infra
-      # outputs" step) — no repo variables needed, so this workflow only needs
-      # 'contents: read'.

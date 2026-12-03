@@ -49,39 +49,50 @@ Microsoft.Storage  Microsoft.Web
 
 ## 1. Which regions are you allowed to deploy to?
 
-Azure for Students subscriptions have an Azure Policy assignment that restricts
-regions. The set is **different per student subscription**.
+Azure for Students subscriptions have a Microsoft-managed Azure Policy assignment
+(**"Allowed resource deployment regions"**, assignment name `sys:regionrestriction`)
+that **denies** deployments outside a per-subscription list of about five regions
+(`RequestDisallowedByAzure`). The list is **different per student subscription**, the
+student cannot edit it, and — note — it is **not described in the official Microsoft
+docs**; the details here come from Microsoft Q&A / Tech Community posts.
 
-- **Portal:** search `Subscriptions` → select your subscription → left menu
-  **Policies** → **Assignments** → open the assignment named
-  **"Allowed resource deployment regions"** (or "Allowed locations") → under
-  **Parameters** read `listOfAllowedLocations` — that list is your allowed
-  region set. If there is no such assignment, all regions are allowed.
-- **CLI:**
+`preflight.sh` reads this policy **first** (Step 0a, right after login) and from then on
+only considers — and only ever suggests — regions from that list. If it cannot read the
+policy it **stops without suggesting anything** instead of guessing (an unverified region
+may be denied). In that case read the list yourself (below) and pass it in:
+`bash scripts/preflight.sh --allowed-regions swedencentral,francecentral` (or set
+`ALLOWED_REGIONS=...`). Those names are used as given, so double-check them.
+
+- **Portal:** search `Policy` → **Authoring** → **Assignments** → open
+  **"Allowed resource deployment regions"** (or "Allowed locations") → **Parameters** →
+  **Allowed locations** (`allowedLocations` / `listOfAllowedLocations`) — that list is your
+  allowed region set. If there is no such assignment, all regions are allowed.
+- **CLI** (what the script does; the library is `scripts/lib/policy-regions.sh`):
   ```bash
   SUB=$(az account show --query id -o tsv)
-  az policy assignment list --scope "/subscriptions/$SUB" -o json \
-    | jq -r '.[] | . as $a
-             | select((($a.properties.policyDefinitionId // $a.policyDefinitionId // "") == "/providers/Microsoft.Authorization/policyDefinitions/e56962a6-4747-49cd-b67b-bf8b01975c4c")
-                      or ((($a.properties.displayName // $a.displayName // "") | test("allowed"; "i"))))
-             | ($a.name // empty)'
-  # then, per assignment name (note: if SEVERAL assignments match, the effective
-  # allowed set is the INTERSECTION of all their location lists):
-  az policy assignment show --name <name> --scope "/subscriptions/$SUB" -o json \
-    | jq -r '(.properties.parameters // .parameters // {})
-             | (.listOfAllowedLocations.value // .allowedLocations.value // .listOfAllowedLocation.value // empty) | .[]?'
+  az policy assignment list --scope "/subscriptions/$SUB" --disable-scope-strict-match -o json \
+    | jq -r '.[] | (.properties // .) as $p
+             | select(($p.displayName // "") | test("allowed (resource deployment )?(regions|locations)"; "i"))
+             | "\(.name): \(($p.parameters.allowedLocations.value // $p.parameters.listOfAllowedLocations.value // []) | join(","))"'
   ```
+  The script also matches the built-in definitions *Allowed locations*
+  (`e56962a6-4747-49cd-b67b-bf8b01975c4c`), *Allowed resource deployment regions*
+  (`b86dabb9-b578-4d7b-b842-3b45e95769a1`) and *Allowed locations for resource groups*
+  (`e765b5de-1225-4ba3-bd56-1ac6695af988`), ignores assignments that are not enforced
+  (`DoNotEnforce`, effect other than `Deny`, excluded via `notScopes`) and, when several
+  assignments apply, uses the **intersection** of their lists (Azure enforces all of them).
+- **Tests:** `bash scripts/tests/test-policy-regions.sh` and
+  `bash scripts/tests/test-preflight-policy.sh` (a fake `az`, no Azure access needed).
 
 ## 2. Which of those regions actually offer the services we need?
 
 You need ONE region that supports all of: Flex Consumption (Functions), Container
 Apps, Cognitive Services/Foundry (AIServices + project), Cosmos DB, Storage,
-Event Grid, Container Registry, Monitor.
+Event Grid, Monitor.
 
 - **CLI:**
   ```bash
   az functionapp list-flexconsumption-locations --query "[].name" -o tsv   # Flex Consumption regions
-  az provider show --namespace Microsoft.App --query "resourceTypes[?resourceType=='containerApps'].locations" -o tsv
   az provider show --namespace Microsoft.CognitiveServices --query "resourceTypes[?resourceType=='accounts'].locations" -o tsv
   ```
   (Provider APIs print display names, e.g. "West Europe" — convert with
@@ -124,7 +135,7 @@ is often **0 TPM**, and increase requests are frequently denied.
 - **Portal:** search `Quotas` → **Quotas** blade → filter by region.
 - **CLI:** `az vm list-usage --location <region> -o table`
 
-(Flex Consumption and Container Apps do not consume VM core quota, so this is
+(Flex Consumption does not consume VM core quota, so this is
 informational only.)
 
 ## 5. Pick the location and continue
@@ -137,8 +148,8 @@ az deployment sub create --template-file infrastructure/main.bicep \
   --location <your-region> --parameters rgName=rg-clc3-<lastname> location=<your-region>
 ```
 
-If the deployment **fails midway** (e.g. Container Apps environment creation
-fails with `AKSCapacityHeavyUsage` — region capacity exhaustion):
+If the deployment **fails midway** (e.g. a regional capacity error such as
+`AKSCapacityHeavyUsage`):
 
 1. **Delete the partial resource group first** — a resource group's location is
    immutable, so you cannot just change the region on a retry:
@@ -185,8 +196,8 @@ gh variable set AZURE_TENANT_ID       --repo "$REPO" --body "$TENANT"
 gh variable set RESOURCE_GROUP        --repo "$REPO" --body "$RG_NAME"
 gh variable set LOCATION              --repo "$REPO" --body "$LOC"
 gh variable set DEPLOYMENT_NAME       --repo "$REPO" --body "clc3-2026"
-# The deploy workflows resolve the resource names (function app, storage, ACR,
-# container app, image container) from the Azure deployment outputs themselves
+# The function-deploy workflow resolves the resource names (function app,
+# storage, image container) from the Azure deployment outputs itself
 # (`az deployment sub show`) — no extra variables to set.
 ```
 

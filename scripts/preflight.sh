@@ -7,10 +7,13 @@
 #      for Students subscriptions do NOT pre-register several of them, most
 #      notably Microsoft.CognitiveServices — an unregistered RP makes the
 #      bicep deployment fail with 'ResourceProviderNotRegistered')
-#   1. which regions the subscription is ALLOWED to deploy to (Azure Policy
-#      "Allowed resource deployment regions" / "Allowed locations")
+#   0a. (runs EARLY, right after login) which regions the subscription is ALLOWED
+#      to deploy to: the Azure Policy "Allowed resource deployment regions" /
+#      "Allowed locations" (Azure for Students: ~5 regions per subscription).
+#      Only these regions are ever suggested; if the policy cannot be read the
+#      script stops instead of guessing (override: --allowed-regions r1,r2).
 #   2. which regions actually offer the services we need (Flex Consumption,
-#      Container Apps, Cognitive Services/Foundry, Cosmos DB, Storage, ...)
+#      Cognitive Services/Foundry, Cosmos DB, Storage, ...)
 #   3. the gpt-5-mini quota (TPM) per candidate region
 #   4. compute quota per candidate region (informational)
 #   5. verdict: RECOMMENDED LOCATION
@@ -35,13 +38,17 @@
 # Git Bash, WSL or the devcontainer — .gitattributes keeps *.sh on LF endings):
 #   bash scripts/preflight.sh            # full run incl. GitHub wiring
 #   bash scripts/preflight.sh --skip-gh  # region/quota checks only
+#   bash scripts/preflight.sh --allowed-regions swedencentral,francecentral
+#                                        # only if the policy lookup fails: the regions you
+#                                        # read from the portal (Policy -> Assignments)
 # =============================================================================
 set -uo pipefail
 
 MODEL_FAMILY="gpt-5-mini"          # model we deploy in the Foundry project
-POLICY_DEF_ID="/providers/Microsoft.Authorization/policyDefinitions/e56962a6-4747-49cd-b67b-bf8b01975c4c"
 # regions we probe for model quota first (EU first, then common student regions)
 QUOTA_PROBE_ORDER="swedencentral francecentral westeurope northeurope germanywestcentral uksouth eastus2 eastus australiaeast westus westus3"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 info()  { printf '\033[1;34m[INFO]\033[0m %s\n' "$*"; }
 warn()  { printf '\033[1;33m[WARN]\033[0m %s\n' "$*"; }
@@ -102,6 +109,22 @@ require_cmd() {
 TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT
 
+# --- options: --skip-gh, --allowed-regions r1,r2 (manual override, see Step 0a) ---
+SKIP_GH=0
+ALLOWED_OVERRIDE="${ALLOWED_REGIONS:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --skip-gh) SKIP_GH=1 ;;
+    --allowed-regions) shift; ALLOWED_OVERRIDE="${1:-}" ;;
+    --allowed-regions=*) ALLOWED_OVERRIDE="${1#*=}" ;;
+    *) warn "ignoring unknown option: $1" ;;
+  esac
+  shift
+done
+
+# shellcheck source=lib/policy-regions.sh
+source "$SCRIPT_DIR/lib/policy-regions.sh"
+
 # --- 0. login / subscription -------------------------------------------------
 info "Step 0: checking Azure CLI login ..."
 if ! require_cmd az || ! require_cmd jq; then
@@ -120,6 +143,48 @@ info "subscription: $SUBNAME ($SUB)"
 az account list-locations --query "[].{name: name, displayName: displayName}" -o json > "$TMPD/locations.json" 2>/dev/null \
   || az account list-locations -o json > "$TMPD/locations.json"
 
+# --- 0a. allowed regions from Azure Policy (runs EARLY, right after login) ------
+# Azure for Students subscriptions carry a Microsoft-managed policy ("Allowed
+# resource deployment regions", assignment 'sys:regionrestriction') that DENIES
+# deployments outside a per-subscription list of ~5 regions. Everything below
+# (service availability, quota, the RECOMMENDED LOCATION) only considers regions
+# from this list: a region is NEVER suggested unless the policy lookup verified it.
+#   POLICY_STATE: restricted = policy list read | none = verified: no such policy
+#                 unknown    = lookup FAILED -> no suggestion without --allowed-regions
+# The lookup itself lives in scripts/lib/policy-regions.sh (unit-tested with a fake az:
+# scripts/tests/test-policy-regions.sh).
+info "Step 0a: reading the allowed-regions Azure Policy (Azure for Students: 'Allowed resource deployment regions') ..."
+lookup_allowed_regions "$SUB" "$TMPD" "$TMPD/locations.json"
+POLICY_SOURCE="policy"
+if [ -n "$ALLOWED_OVERRIDE" ]; then
+  # manual override: the student read the list from the portal (see scripts/README.md section 1)
+  echo "$ALLOWED_OVERRIDE" | tr ', ' '\n\n' | sed '/^$/d' | tr 'A-Z' 'a-z' | sort -u > "$ALLOWED"
+  unknown_regions="$(comm -23 "$ALLOWED" <(jq -r '.[].name' "$TMPD/locations.json" | sort -u) | paste -sd, -)"
+  if [ -n "$unknown_regions" ]; then
+    err "--allowed-regions contains names that are not Azure regions: $unknown_regions (list valid names: az account list-locations --query '[].name' -o tsv)"
+    exit 2
+  fi
+  POLICY_STATE="restricted"; POLICY_SOURCE="manual override (--allowed-regions)"
+  warn "using the allowed regions you passed manually (NOT verified against the policy): $(paste -sd, "$ALLOWED")"
+fi
+case "$POLICY_STATE" in
+  restricted)
+    info "allowed regions ($POLICY_SOURCE): $(paste -sd, "$ALLOWED")"
+    if [ ! -s "$ALLOWED" ]; then
+      err "the policy allows NO region at all — nothing can be deployed on this subscription."
+      manual "Open a support request (portal -> Help + support) or use another subscription; see scripts/README.md section 1."
+      exit 2
+    fi ;;
+  none)
+    jq -r '.[].name' "$TMPD/locations.json" | sort -u > "$ALLOWED"
+    info "no enforced allowed-regions policy applies to this subscription (verified) -> all regions are allowed." ;;
+  *)
+    err "could NOT read the allowed-regions policy — refusing to suggest any region (an unverified region may be denied: RequestDisallowedByAzure)."
+    manual "Read your allowed regions in the portal: Policy -> Authoring -> Assignments -> 'Allowed resource deployment regions' -> Parameters -> Allowed locations."
+    manual "Then re-run with them:  bash scripts/preflight.sh --allowed-regions region1,region2,...   (see scripts/README.md section 1)"
+    exit 2 ;;
+esac
+
 # --- 0b. register the resource providers the deployment needs -----------------
 # Azure for Students subscriptions do NOT pre-register all resource providers
 # (most notably Microsoft.CognitiveServices). An unregistered RP makes the
@@ -127,7 +192,7 @@ az account list-locations --query "[].{name: name, displayName: displayName}" -o
 # 'az provider show' region lists are only complete once the RP is registered.
 # Registration is async -> register everything first, then wait for 'Registered'.
 info "Step 0b: registering required resource providers (Cognitive Services is NOT pre-registered on Azure for Students) ..."
-REQUIRED_RPS="Microsoft.App Microsoft.Authorization Microsoft.CognitiveServices Microsoft.ContainerRegistry Microsoft.DocumentDB Microsoft.EventGrid Microsoft.Insights Microsoft.OperationalInsights Microsoft.Resources Microsoft.Storage Microsoft.Web"
+REQUIRED_RPS="Microsoft.Authorization Microsoft.CognitiveServices Microsoft.DocumentDB Microsoft.EventGrid Microsoft.Insights Microsoft.OperationalInsights Microsoft.Resources Microsoft.Storage Microsoft.Web"
 for rp in $REQUIRED_RPS; do
   state="$(az provider show --namespace "$rp" --query registrationState -o tsv 2>/dev/null || echo Unknown)"
   if [ "$state" = "Registered" ]; then
@@ -160,67 +225,6 @@ else
   info "all required resource providers are Registered."
 fi
 
-# --- 1. allowed regions from Azure Policy ------------------------------------
-# POLICY_STATE: restricted = policy list read | none = no such assignment (verified)
-#               unknown   = discovery FAILED -> must not claim "all regions allowed"
-info "Step 1: reading 'Allowed resource deployment regions' policy assignment ..."
-ALLOWED="$TMPD/allowed.txt"; : > "$ALLOWED"
-POLICY_STATE="unknown"
-if az policy assignment list --scope "/subscriptions/$SUB" -o json > "$TMPD/assignments.json" 2>"$TMPD/assignments.err"; then
-  # tolerate both response shapes: fields under .properties (list) or top-level
-  jq -r --arg def "$POLICY_DEF_ID" '
-    .[] | . as $a
-    | select((($a.properties.policyDefinitionId // $a.policyDefinitionId // "") == $def)
-             or ((($a.properties.displayName // $a.displayName // "") | test("allowed (resource deployment )?regions|allowed locations"; "i"))))
-    | ($a.name // empty)' "$TMPD/assignments.json" > "$TMPD/assignment_names.txt" 2>/dev/null || true
-  # Azure enforces ALL matching allowed-location assignments together, so the
-  # effective allowed set is the INTERSECTION across assignments (not a union).
-  n=0; READ_FAIL=0
-  while read -r aname; do
-    [ -z "$aname" ] && continue
-    n=$((n+1))
-    if az policy assignment show --name "$aname" --scope "/subscriptions/$SUB" -o json 2>/dev/null \
-       | jq -r '(.properties.parameters // .parameters // {})
-                  | (.listOfAllowedLocations.value // .allowedLocations.value // .listOfAllowedLocation.value // empty)
-                  | .[]?' 2>/dev/null > "$TMPD/policy_$n.txt" && [ -s "$TMPD/policy_$n.txt" ]; then
-      :
-    else
-      READ_FAIL=1
-    fi
-  done < "$TMPD/assignment_names.txt"
-  if [ "$n" -gt 0 ] && [ "$READ_FAIL" = "0" ]; then
-    first=1
-    for i in $(seq 1 "$n"); do
-      if [ "$first" = "1" ]; then
-        cp "$TMPD/policy_$i.txt" "$ALLOWED"; first=0
-      else
-        comm -12 <(sort -u "$ALLOWED") <(sort -u "$TMPD/policy_$i.txt") > "$TMPD/allowed_new.txt"
-        mv "$TMPD/allowed_new.txt" "$ALLOWED"
-      fi
-    done
-    sort -u "$ALLOWED" -o "$ALLOWED"
-    POLICY_STATE="restricted"
-  elif [ "$n" -gt 0 ]; then
-    POLICY_STATE="unknown" # assignment(s) exist but at least one could not be read
-  else
-    POLICY_STATE="none"    # verified: no allowed-regions assignment at subscription scope
-  fi
-else
-  warn "could not list policy assignments: $(head -c 200 "$TMPD/assignments.err")"
-fi
-if [ "$POLICY_STATE" = "restricted" ]; then
-  sort -u "$ALLOWED" > "$TMPD/allowed_sorted.txt"; mv "$TMPD/allowed_sorted.txt" "$ALLOWED"
-  info "allowed regions (policy): $(paste -sd, "$ALLOWED")"
-else
-  jq -r '.[].name' "$TMPD/locations.json" > "$ALLOWED"
-  if [ "$POLICY_STATE" = "none" ]; then
-    info "no allowed-regions policy assignment found at subscription scope -> ALL regions are allowed for this subscription."
-  else
-    warn "allowed-regions policy could NOT be verified -> all regions are used as candidates, but this is UNVERIFIED."
-    manual "Confirm your allowed regions manually BEFORE deploying: portal -> Subscriptions -> your subscription -> Policies -> Assignments -> open 'Allowed resource deployment regions' -> read listOfAllowedLocations. See scripts/README.md section 1."
-  fi
-fi
-
 # --- 2. service availability per region --------------------------------------
 info "Step 2: collecting service region availability ..."
 provider_locations() { # $1 namespace, $2 resourceType -> region names
@@ -236,17 +240,15 @@ flex_locations() {
 }
 # per-service region lists — the final candidate set is the INTERSECTION of ALL
 # of them (a union would let a region pass that lacks e.g. Cosmos or Event Grid)
-provider_locations Microsoft.App containerApps           | sort -u > "$TMPD/r_aca.txt"
 flex_locations                                           | sort -u > "$TMPD/r_flex.txt"
 provider_locations Microsoft.CognitiveServices accounts  | sort -u > "$TMPD/r_ai.txt"
 provider_locations Microsoft.DocumentDB databaseAccounts  | sort -u > "$TMPD/r_cosmos.txt"
 provider_locations Microsoft.Storage storageAccounts      | sort -u > "$TMPD/r_storage.txt"
 provider_locations Microsoft.EventGrid systemTopics       | sort -u > "$TMPD/r_eventgrid.txt"
-provider_locations Microsoft.ContainerRegistry registries | sort -u > "$TMPD/r_acr.txt"
 provider_locations Microsoft.OperationalInsights workspaces | sort -u > "$TMPD/r_monitor.txt"
 provider_locations Microsoft.Web sites                    | sort -u > "$TMPD/r_web.txt"
 
-SERVICE_FILES=(r_aca r_flex r_ai r_cosmos r_storage r_eventgrid r_acr r_monitor r_web)
+SERVICE_FILES=(r_flex r_ai r_cosmos r_storage r_eventgrid r_monitor r_web)
 SERVICE_OK=1
 for f in "${SERVICE_FILES[@]}"; do
   if [ ! -s "$TMPD/$f.txt" ]; then
@@ -256,7 +258,7 @@ for f in "${SERVICE_FILES[@]}"; do
 done
 if [ "$SERVICE_OK" = "0" ]; then
   warn "could not query all provider region lists — candidate set below is UNVERIFIED."
-  manual "Service regions: compare your allowed regions with https://learn.microsoft.com/azure/azure-functions/flex-consumption-plan (Flex regions), the Container Apps region list, and the Foundry projects region list https://learn.microsoft.com/azure/foundry/reference/region-support. See scripts/README.md section 2."
+  manual "Service regions: compare your allowed regions with https://learn.microsoft.com/azure/azure-functions/flex-consumption-plan (Flex regions) and the Foundry projects region list https://learn.microsoft.com/azure/foundry/reference/region-support. See scripts/README.md section 2."
 fi
 
 # intersection: allowed AND every single core service
@@ -264,27 +266,33 @@ JQ_ARGS=(--rawfile a "$ALLOWED")
 for f in "${SERVICE_FILES[@]}"; do JQ_ARGS+=(--rawfile "${f#r_}" "$TMPD/$f.txt"); done
 jq -n "${JQ_ARGS[@]}" '
   def arr($s): $s | split("\n") | map(select(length > 0));
-  arr($a) as $A | arr($aca) as $ACA | arr($flex) as $FLEX | arr($ai) as $AI
+  arr($a) as $A | arr($flex) as $FLEX | arr($ai) as $AI
   | arr($cosmos) as $COSMOS | arr($storage) as $STORAGE | arr($eventgrid) as $EG
-  | arr($acr) as $ACR | arr($monitor) as $MON | arr($web) as $WEB
+  | arr($monitor) as $MON | arr($web) as $WEB
   | [$A[] | select(
-      (. as $x | $ACA     | index($x)) and
       (. as $x | $FLEX    | index($x)) and
       (. as $x | $AI      | index($x)) and
       (. as $x | $COSMOS  | index($x)) and
       (. as $x | $STORAGE | index($x)) and
       (. as $x | $EG      | index($x)) and
-      (. as $x | $ACR     | index($x)) and
       (. as $x | $MON     | index($x)) and
       (. as $x | $WEB     | index($x)))]' \
   > "$TMPD/candidates.json"
 CANDIDATES="$(jq -r '.[]' "$TMPD/candidates.json" 2>/dev/null | paste -sd' ' -)"
 if [ -z "${CANDIDATES// }" ]; then
   err "intersection of allowed + service regions is EMPTY."
+  info "allowed region -> services NOT available there:"
+  for region in $(paste -sd' ' "$ALLOWED"); do
+    missing=""
+    for pair in "r_flex:Flex Consumption" "r_ai:Foundry (Cognitive Services)" "r_cosmos:Cosmos DB" "r_storage:Storage" "r_eventgrid:Event Grid" "r_monitor:Log Analytics" "r_web:Web Apps"; do
+      grep -qx "$region" "$TMPD/${pair%%:*}.txt" 2>/dev/null || missing="$missing, ${pair#*:}"
+    done
+    printf '  %-18s %s\n' "$region" "${missing#, }"
+  done
   manual "No common region. Check scripts/README.md section 2: either request region access (support request) or re-check your allowed-regions policy."
   exit 2
 fi
-info "candidate regions (allowed ∩ Flex ∩ ContainerApps ∩ AI ∩ core services): $CANDIDATES"
+info "candidate regions (allowed ∩ Flex ∩ AI ∩ core services): $CANDIDATES"
 
 # --- 3. model quota (TPM) per candidate region --------------------------------
 info "Step 3: probing $MODEL_FAMILY quota (TPM) in candidate regions (this can take a minute) ..."
@@ -344,7 +352,7 @@ fi
 printf '\nRECOMMENDED LOCATION: %s\n' "$RECOMMENDED"
 info "The DEPLOY ENVIRONMENT section at the end of this output prints ready-to-copy export commands and the full 'az deployment sub create' command for this location."
 info "If the deployment fails midway: FIRST delete the partial resource group (az group delete --name <rgName> --yes), THEN re-run with a NEW deployment name (--name clc3-2026-r2) — a resource group's location is immutable, so retrying in another region also needs a fresh rgName."
-info "If Container Apps environment creation fails with AKSCapacityHeavyUsage, re-run with the next OK region from the table above (fresh rgName + deployment name)."
+info "If the deployment fails with a regional capacity error, re-run with the next OK region from the table above (fresh rgName + deployment name)."
 info "======================================================="
 
 # --- 6. GitHub wiring: repo secret (az token store) + variables ---------------
@@ -352,8 +360,6 @@ info "======================================================="
 # registration is disabled there), so the workflows authenticate with the
 # student's own az CLI token store, stored as the repo secret AZURE_CLI_TOKENS.
 # The runner decodes it into $HOME/.azure (see the workflows' login step).
-SKIP_GH=0
-for a in "$@"; do [ "$a" = "--skip-gh" ] && SKIP_GH=1; done
 
 if [ "$SKIP_GH" = "1" ]; then
   info "Step 6: skipped (--skip-gh). Manual GitHub wiring: scripts/README.md section 6."
@@ -400,7 +406,7 @@ else
 
     # --- upload token: set once, keep stable across CI redeploys ---
     if gh secret list --repo "$REPO" --jq '.[].name' 2>/dev/null | grep -qx UPLOAD_TOKEN; then
-      info "secret UPLOAD_TOKEN already exists — keeping it (CI infra redeploys reuse it). Read the current value for README step 4/7 with: az containerapp secret show --name <containerAppName> --resource-group $RG_NAME --secret-name upload-token --query value -o tsv"
+      info "secret UPLOAD_TOKEN already exists — keeping it (CI infra redeploys reuse it). Read the current value for README step 4/7 with: az functionapp config appsettings list --name func-<suffix> --resource-group $RG_NAME --query \"[?name=='UPLOAD_TOKEN'].value\" -o tsv"
     else
       UPLOAD_TOKEN="$(openssl rand -hex 16)"
       gh secret set UPLOAD_TOKEN --repo "$REPO" --body "$UPLOAD_TOKEN" \
@@ -414,7 +420,7 @@ else
     gh variable set LOCATION              --repo "$REPO" --body "$LOC"      && \
     gh variable set DEPLOYMENT_NAME       --repo "$REPO" --body "clc3-2026" \
       && info "variables set: AZURE_SUBSCRIPTION_ID, AZURE_TENANT_ID, RESOURCE_GROUP=$RG_NAME, LOCATION=$LOC, DEPLOYMENT_NAME=clc3-2026"
-    info "The deploy workflows resolve the resource names (function app, storage, ACR, container app, image container) directly from the Azure deployment outputs (az deployment sub show) — no extra repo variables needed."
+    info "The deploy workflows resolve the resource names (function app, storage, image container) directly from the Azure deployment outputs (az deployment sub show) — no extra repo variables needed."
 
     info "SECURITY: AZURE_CLI_TOKENS carries YOUR credentials (Owner on your own subscription). Keep the fork PRIVATE and give write access only to yourself — anyone with write access to the repo can read secrets through a workflow. GitHub masks the value in logs."
     info "Next: README step 4 — deploy the infra with the DEPLOY ENVIRONMENT section printed below"
