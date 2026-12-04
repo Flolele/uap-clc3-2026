@@ -44,7 +44,7 @@
 # =============================================================================
 set -uo pipefail
 
-MODEL_FAMILY="gpt-5-mini"          # model we deploy in the Foundry project
+MODEL_FAMILY="gpt4.1-mini"          # model we deploy in the Foundry project
 # regions we probe for model quota first (EU first, then common student regions)
 QUOTA_PROBE_ORDER="swedencentral francecentral westeurope northeurope germanywestcentral uksouth eastus2 eastus australiaeast westus westus3"
 
