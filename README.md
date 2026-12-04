@@ -111,7 +111,7 @@ Same as in previous semesters: create any Cognitive Services resource once in th
 (portal.azure.com → Create a resource → Cognitive Services → check *Responsible AI terms* → create →
 then delete the resource group again), **or** in your subscription: Access control (IAM) → add
 *Cognitive Services Contributor* for your user, then create+delete a throwaway Cognitive Services
-resource in **West Europe** and tick the Responsible AI checkbox. Without this, the Foundry resource
+resource in **one of your allowed regions** (the `RECOMMENDED LOCATION` from the pre-flight check; West Europe is often not allowed on student subscriptions) and tick the Responsible AI checkbox. Without this, the Foundry resource
 cannot be created.
 
 ## 4. Deploy the infrastructure
@@ -165,7 +165,8 @@ func azure functionapp publish <functionAppName from step 4 outputs> --build loc
 ```
 
 Flex Consumption has **no remote build**, hence `--build local`. Then check the portal: resource group →
-function app → **Functions** → you should see `AnalyzeImage` (trigger: Blob, enabled).
+function app → **Functions** → you should see `AnalyzeImage` (trigger: Blob) plus the HTTP functions
+`UploadImage`, `UploadForm` and `Health` (the upload endpoint of step 6), all enabled.
 
 > **macOS gotcha (Apple Silicon, verified with Core Tools 4.16.1):** `func ... publish --build local`
 > deletes any pre-seeded `.python_packages` and re-runs pip *without* a `--platform` flag, so on macOS
@@ -174,15 +175,15 @@ function app → **Functions** → you should see `AnalyzeImage` (trigger: Blob,
 > pip to resolve Linux wheels via env vars (pip maps them to `--platform`/`--python-version`/`--abi`/
 > `--only-binary`), or build inside a Linux container:
 > ```bash
-> # option A — make func's own pip resolve manylinux wheels (verified: "1 functions loaded")
+> # option A — make func's own pip resolve manylinux wheels (verified: all functions load)
 > rm -rf .python_packages
 > PIP_PLATFORM=manylinux2014_x86_64 PIP_PYTHON_VERSION=3.13 PIP_ABI=cp313 PIP_ONLY_BINARY=:all: \
 >   func azure functionapp publish <app> --build local
 > # option B — run func inside a Linux container (needs your az login + func inside the image)
 > ```
 > Also match the local Python **minor version** to the app (3.13). Check the result in the portal
-> (function app → Functions → `AnalyzeImage`) or in Log Analytics: `AppTraces | where Message
-> contains "functions loaded"` must show **1**, not `invalid ELF header`.
+> (function app → Functions → all four functions) or in Log Analytics: `AppTraces | where Message
+> contains "functions loaded"` must show **4**, not `invalid ELF header`.
 
 **Create the Event Grid subscription (after the code is published!)** — the blob trigger uses the
 Event Grid source, and its endpoint is the *blob extension webhook*, validated against the published
@@ -260,44 +261,79 @@ storage, Event Grid, Cosmos DB, the Foundry account and the function app host.
 Open **portal → Log Analytics workspaces → `log-<suffix>` → Logs** and try:
 
 ```kusto
+// End-to-end trace of one upload: upload function -> blob storage -> Event Grid ->
+// AnalyzeImage -> Cosmos DB. Set the file you uploaded and the time window; no resource
+// names are needed (the workspace only contains this deployment's resources).
+let FileName = "test.jpeg";
 let Start = ago(1h);
 let End   = now();
 union withsource=SourceTable
-(
+(   // 1. upload function: the HTTP request (200 ok, 401 wrong token, 400/413 bad file)
     AppRequests
     | where TimeGenerated between (Start .. End)
     | where Name == "UploadImage"
-    | project TimeGenerated, Stage="1. upload function", Operation=Name, ResultCode=tostring(ResultCode), Details=Url
+    | project TimeGenerated, Stage="1. upload function", Operation=Name, ResultCode=tostring(ResultCode),
+              Details=strcat(Url, " | ", round(DurationMs), " ms")
 ),
-(
+(   // 2. blob storage: the upload writes (PutBlob), AnalyzeImage reads (GetBlob); failures (>= 400) always show
     StorageBlobLogs
     | where TimeGenerated between (Start .. End)
-    | where AccountName == "stkjqsqlrmoxvqs"
-    | where Uri has "imageanalysis/test.jpeg"
-    | where OperationName in~ ("PutBlob", "GetBlobProperties", "GetBlob")
-    | project TimeGenerated, Stage="2. blob storage", Operation=OperationName, ResultCode=StatusCode,
-              Details=strcat(Uri, " | CallerIp=", CallerIpAddress, " | ObjectKey=", ObjectKey)
+    | where Uri has strcat("imageanalysis/", FileName)
+    | where OperationName in ("PutBlob", "GetBlob") or toint(StatusCode) >= 400
+    | project TimeGenerated, Stage="2. blob storage", Operation=OperationName, ResultCode=tostring(StatusCode),
+              Details=strcat(AuthenticationType, " | CallerIp=", CallerIpAddress, " | ObjectId=", RequesterObjectId)
 ),
-(
+(   // 3. Event Grid -> function: the host logs why AnalyzeImage started
     AppTraces
     | where TimeGenerated between (Start .. End)
-    | where Message has_any ("New blob detected(EventGrid)", "AnalyzeImage triggered", "Wrote Cosmos document")
-    | project TimeGenerated, Stage="3. function / analyzer", Operation=OperationName, ResultCode="", Details=Message
+    | where Message has "New blob detected(EventGrid)" and Message has FileName
+    | project TimeGenerated, Stage="3. event grid -> function", Operation=OperationName, ResultCode="", Details=Message
 ),
-(
+(   // 4. AnalyzeImage: invocation result, own traces, errors (the blob trigger retries a failed attempt)
+    union
+      (AppRequests
+       | where Name == "AnalyzeImage"
+       | project TimeGenerated, Operation=Name, ResultCode=iff(Success, "Succeeded", "Failed"),
+                 Details=strcat(round(DurationMs), " ms | operation ", OperationId)),
+      (AppTraces
+       | where Message has_any ("AnalyzeImage triggered", "Wrote Cosmos document") and Message has FileName
+       | project TimeGenerated, Operation=OperationName, ResultCode="", Details=Message),
+      (AppExceptions
+       | where OperationName == "AnalyzeImage"
+       | project TimeGenerated, Operation=OperationName, ResultCode="Exception",
+                 Details=strcat(ExceptionType, ": ", substring(OuterMessage, 0, 200)))
+    | where TimeGenerated between (Start .. End)
+    | project TimeGenerated, Stage="4. analyze function", Operation, ResultCode, Details
+),
+(   // 5. Cosmos DB: the output binding's data-plane requests
     AzureDiagnostics
     | where TimeGenerated between (Start .. End)
     | where ResourceProvider =~ "MICROSOFT.DOCUMENTDB"
     | where Category =~ "DataPlaneRequests"
     | where requestResourceId_s has "/dbs/ImageAnalysis/colls/results"
-    | where OperationName in ("Read", "Create")
-    | project TimeGenerated, Stage="4. cosmos db", Operation=OperationName, ResultCode=statusCode_s,
+    | where OperationName in ("Read", "Create", "Upsert", "Replace")
+    | project TimeGenerated, Stage="5. cosmos db", Operation=OperationName, ResultCode=statusCode_s,
               Details=strcat(requestResourceType_s, " ", requestResourceId_s, " | charge=", requestCharge_s)
 )
 | project TimeGenerated, Stage, SourceTable, Operation, ResultCode, Details
 | order by TimeGenerated asc
 | take 5000
 ```
+
+The query returns one time-ordered row per hop for the file you uploaded (`FileName`) — adjust `FileName`
+and the time window (`Start`/`End`) first; telemetry reaches the workspace after about 1–5 minutes:
+
+| Stage | Source | What you see |
+|---|---|---|
+| 1. upload function | `AppRequests` (`UploadImage`) | the HTTP call: `200`, or `401` (wrong token), `400`/`413` (bad file) |
+| 2. blob storage | `StorageBlobLogs` | `PutBlob` by the upload function, `GetBlob` by `AnalyzeImage` (same managed-identity object id); any failed (>= 400) access to the file |
+| 3. event grid -> function | `AppTraces` | the host's "New blob detected(EventGrid)" line that starts `AnalyzeImage` (a *successful* delivery has no Event Grid log of its own) |
+| 4. analyze function | `AppRequests` + `AppTraces` + `AppExceptions` | invocation result and duration, "AnalyzeImage triggered" / "Wrote Cosmos document", and errors — a failed attempt is retried automatically by the blob trigger, so you may see `Failed` followed by `Succeeded` |
+| 5. cosmos db | `AzureDiagnostics` | the output binding's `Read`/`Create` data-plane requests on `ImageAnalysis/results` |
+
+The call to the Foundry model has no log line of its own (project-endpoint calls do not emit request logs);
+its duration is the gap between "AnalyzeImage triggered" and "Wrote Cosmos document" in stage 4, and token usage
+is in the `AzureMetrics` query of the guide's Phase 3 / the Foundry portal's *Monitoring* page.
 
 Platform **metrics** (CPU, requests, RU/s, …) need no setup: **portal → any resource → Monitor →
 Metrics** (Azure Monitor metrics are emitted automatically); the same metrics are also copied into

@@ -1,5 +1,11 @@
 # Validation log (2026-11-14)
 
+> **Historical log.** This file records the live validation of the **first version** of the repo (2026-11-14),
+> when the upload endpoint was an **Azure Container App** with an ACR. Since PR #10 the upload endpoint is an
+> HTTP function inside the function app and there is no container app, registry or container environment, so the
+> Container App / ACR entries below (e.g. C1, E14, E16, the `AKSCapacityHeavyUsage` notes) are superseded.
+> The current student path is [example-guide.md](example-guide.md) and the [README](../README.md).
+
 What was executed and verified while implementing this repo. No production resources
 were created; the only write was a temporary empty resource group used for server-side
 what-if validation (deleted again afterwards).

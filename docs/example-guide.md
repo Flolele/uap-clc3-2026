@@ -93,7 +93,7 @@ flowchart LR
 |---|---|---|
 | **Storage (GPv2)** | `st-*`, container `imageanalysis` | Landing zone for uploaded images; emits `BlobCreated` events |
 | **Event Grid** (system topic) | `systopic-*` | Routes `BlobCreated` events to the function's blob webhook |
-| **Function App** (Flex Consumption, Python 3.13) | `func-*` | `AnalyzeImage` (blob trigger): reads the blob, calls the model via the Foundry SDK with managed identity, writes the result via Cosmos output binding |
+| **Function App** (Flex Consumption, Python 3.13) | `func-*` | Hosts **both** halves of the pipeline: the HTTP upload endpoint (`UploadImage` = `POST /api/upload`, plus `UploadForm` and `Health`; token-protected, writes the blob with the function's managed identity) and `AnalyzeImage` (blob trigger): reads the blob, calls the model via the Foundry SDK with managed identity, writes the result via Cosmos output binding |
 | **Azure AI Foundry** | account `ais-*`, project `clc3-project`, deployment `gpt-5-mini` | Vision-language model (version `2025-08-07`, `GlobalStandard`) that returns the image analysis as JSON |
 | **Cosmos DB** (serverless) | `cosmos-*`, db `ImageAnalysis`, container `results` (pk `/filename`) | Stores one analysis document per image (`id` = file name) |
 | **Log Analytics + App Insights** | `log-*`, `appi-*` | Central logs/metrics/traces for all resources (Phase 3) |
@@ -156,7 +156,7 @@ flowchart TB
    ```bash
    bash scripts/preflight.sh
    ```
-   Note the printed `RECOMMENDED LOCATION` (call it `$LOC`) and the candidate-region list. If a check can't run automatically, the script prints the equivalent manual step — see **Troubleshooting** below.
+   The script first reads the **allowed-regions Azure Policy** of your subscription (Azure for Students allows only about five regions, different per student) and from then on **only suggests allowed regions**. Note the printed `RECOMMENDED LOCATION` (call it `$LOC`) and the candidate-region list. If it cannot read the policy it stops without a recommendation — read your allowed regions in the portal (Policy → Assignments → *Allowed resource deployment regions*) and run `bash scripts/preflight.sh --allowed-regions region1,region2`. If another check can't run automatically, the script prints the equivalent manual step — see **Troubleshooting** below.
    Step 6 of the script also generates and prints your `UPLOAD_TOKEN` once and pushes it (together with `AZURE_CLI_TOKENS`) as repo secrets — see [The upload token (UPLOAD_TOKEN)](#the-upload-token-upload_token).
 5. **Budget alert (free)** — Portal → Cost Management → Budgets → Add, or:
    ```bash
@@ -165,7 +165,7 @@ flowchart TB
      --url "https://management.azure.com/subscriptions/$SUB/providers/Microsoft.Consumption/budgets/clc3-budget?api-version=2023-11-01" \
      --body "{\"properties\":{\"category\":\"cost\",\"amount\":40,\"timeGrain\":\"monthly\",\"timePeriod\":{\"startDate\":\"$(date +%Y-%m-01)\",\"endDate\":\"$(date -v+1y +%Y-%m-%d 2>/dev/null || date -d '+1 year' +%Y-%m-%d)\"},\"notifications\":{\"Alert80\":{\"enabled\":true,\"operator\":\"GreaterThan\",\"threshold\":80,\"contactEmails\":[\"<you@students.fhooe.at>\"]}}}}"
    ```
-6. **Responsible AI terms** (once per subscription, [README step 3](../README.md#3-step-0--pre-flight-checks-mandatory-do-this-first)): Portal → Create a resource → *Cognitive Services* → tick *Responsible AI terms* → create in West Europe → delete the resource group again.
+6. **Responsible AI terms** (once per subscription, [README step 3](../README.md#3-step-0--pre-flight-checks-mandatory-do-this-first)): Portal → Create a resource → *Cognitive Services* → tick *Responsible AI terms* → create it in **one of your allowed regions** (the `RECOMMENDED LOCATION` from step 4 — West Europe is often *not* allowed on student subscriptions) → delete the resource group again.
 7. **Read the IaC before deploying** (15 min): open `infrastructure/main.bicep` and skim `infrastructure/modules/*.bicep`. Identify: params (`rgName`, `location`, `uploadToken`, model params), `var nameSuffix = take(uniqueString(subscription().subscriptionId, rgName), 16)`, the module blocks, module outputs feeding other modules' params, `dependsOn`. See [infrastructure diagram](diagrams/infrastructure.mermaid).
 8. **Deploy via CLI + Bicep** ([README step 4](../README.md#4-deploy-the-infrastructure)). From the repo root, using the **`UPLOAD_TOKEN` printed by preflight step 6**:
    ```bash
@@ -179,7 +179,7 @@ flowchart TB
     - Storage `st*`: Data storage → Containers → `imageanalysis`; note the Event Grid **system topic** `systopic-*`; Access control (IAM) → role assignments.
     - Foundry `ais-*` → project `clc3-project` → **Model catalog / Deployments**: `gpt-5-mini`, version `2025-08-07`, SKU `GlobalStandard`, capacity. Endpoint + keys blade (note: RBAC, not keys).
     - Cosmos `cosmos-*`: Data Explorer → `ImageAnalysis` / `results` → partition key `/filename`; Settings → serverless.
-    - Function app `func-*` + plan `asp-*`: Overview → Flex Consumption; Configuration → app settings (identity-based connections, `APPLICATIONINSIGHTS_CONNECTION_STRING` with AAD).
+    - Function app `func-*` + plan `asp-*`: Overview → Flex Consumption; Configuration → app settings (identity-based connections, `APPLICATIONINSIGHTS_CONNECTION_STRING` with AAD, and `UPLOAD_TOKEN` — the shared token of the upload endpoint).
     - Function app `func-*`: the Functions list is empty until the code is published in Phase 2 (then `AnalyzeImage`, `UploadImage`, `UploadForm`, `Health`).
     - LAW `log-*` + App Insights `appi-*`: retention 30 days; workspace-based App Insights.
 
@@ -189,7 +189,7 @@ flowchart TB
 2. What does `take(uniqueString(subscription().subscriptionId, rgName), 16)` guarantee, and why is the length capped at 16 for storage/Cosmos names?
 3. Trace one example of resource chaining: how does `function.bicep` learn the storage account name? (`storage.outputs.*` → module params)
 4. What is the purpose of `dependsOn` in `main.bicep`, and which dependency is implicit via outputs?
-5. In the Portal, where do you see which role assignments exist, and which built-in roles are used? (Storage Blob Data Contributor/Owner, AcrPull, Foundry User, …)
+5. In the Portal, where do you see which role assignments exist, and which built-in roles are used? (Storage Blob Data Owner, Storage Queue Data Contributor, Azure AI / Foundry User, Monitoring Metrics Publisher, Cosmos DB Built-in Data Contributor)
 6. Which resource in the RG costs a fixed daily amount? (None — everything is consumption-based or free-tier at this scale.)
 7. Why does the function app have no functions yet at this point? What fixes it in Phase 2?
 
@@ -202,7 +202,7 @@ flowchart TB
 **Phase 2 diagram — how your fork gets wired and how the CI workflows deploy** (raw: [cicd.mermaid](diagrams/cicd.mermaid)):
 
 ```mermaid
-%% CI/CD flow: how a student fork gets wired and how the three workflows deploy.
+%% CI/CD flow: how a student fork gets wired and how the two workflows deploy.
 %% Auth = the student's az CLI token store as repo secret (no service principal —
 %% app registration is disabled in the FH OOe tenant).
 %% Rendered by GitHub when this file is opened; linked from README.md.
@@ -248,7 +248,7 @@ flowchart LR
 
    **You already deployed the infrastructure manually in Phase 1 — that is fine, do not delete anything:** the CI `infra-deploy` run is an *incremental* update of the same subscription-level deployment (same template, same parameters), so it creates **no new resources** — it just re-applies the existing ones. It also re-applies the same `UPLOAD_TOKEN` (the preflight secret you used in Phase 1), so your saved token keeps working.
 
-   After `function-deploy` succeeds, both functions (`AnalyzeImage` and the `UploadImage` upload endpoint) are live — **steps 3–4 below are optional manual equivalents**, shown so you can see and compare what the workflows do.
+   `function-deploy` ends with a smoke test (`GET /api/health` on your function app) and creates the Event Grid subscription, so a green run means the upload endpoint answers and blob events reach `AnalyzeImage`. After it succeeds, all four functions (`AnalyzeImage`, `UploadImage`, `UploadForm`, `Health`) are live — **steps 3–4 below are optional manual equivalents**, shown so you can see and compare what the workflows do.
 
 3. > [!NOTE]
    > **Optional — manual function deploy** (not required: the `function-deploy` workflow already published the function). Run this to see the same deployment done from your machine without CI ([README step 5](../README.md#5-deploy-the-function-flex-consumption--python)):
@@ -262,7 +262,7 @@ flowchart LR
    > ```
    >
    > (On Linux/Windows the `PIP_*` env vars and `rm -rf` are harmless no-ops in effect — the command works everywhere.)
-   > Verify: the `func` output lists `AnalyzeImage - [blobTrigger]`; Portal → function app → **Functions** → `AnalyzeImage` present (trigger: Blob, enabled).
+   > Verify: the `func` output lists `AnalyzeImage - [blobTrigger]` plus the three HTTP functions (`UploadImage`, `UploadForm`, `Health`); Portal → function app → **Functions** shows all four enabled. Quick check: `curl https://<functionAppName>.azurewebsites.net/api/health` → `{"status": "ok"}`.
 
 4. > [!NOTE]
    > **Optional — manual Event Grid subscription** (not required: `function-deploy` already creates/updates it). Needed only if you published the function purely by hand (step 3) and no CI run did it — the webhook endpoint is validated against the published function, so this must come after a publish:
@@ -291,7 +291,7 @@ flowchart LR
 5. Why is the Event Grid subscription created only *after* `func publish`? What endpoint does it use and which system key authenticates it?
 6. Why does Flex Consumption need `--build local`? What breaks on macOS without the `PIP_*` env vars?
 7. Which model version is deployed and why not `gpt-4o-mini`? Where do you check deprecations?
-8. In the workflows, where do `ACR_NAME`/`FUNCTION_APP_NAME`/etc. come from, and why not repo variables set by CI?
+8. In the workflows, where do `FUNCTION_APP_NAME` / `STORAGE_ACCOUNT_NAME` / `IMAGE_CONTAINER_NAME` come from, and why not repo variables set by CI?
 
 ---
 
@@ -330,20 +330,20 @@ flowchart LR
 
 ## Exact steps
 
-1. **E2E upload** ([README step 7](../README.md#7-test-end-to-end)):
+1. **E2E upload** ([README step 7](../README.md#7-test-end-to-end)). Read the token back from the function app (it is the `UPLOAD_TOKEN` app setting) and call the endpoint — `uploadUrl` from the Phase 1 deployment outputs is `https://<functionAppName>.azurewebsites.net/api/upload`:
    ```bash
-   curl -H "X-Upload-Token: $UPLOAD_TOKEN" -F "file=@test.jpeg" https://<functionAppName>.azurewebsites.net/api/upload
-   # expect HTTP 200 + JSON {blobName, container, size, message}
-   curl -H "X-Upload-Token: wrong-token" -F "file=@test.jpeg" https://<functionAppName>.azurewebsites.net/api/upload
+   RG=rg-clc3-<your-lastname>; APP=<functionAppName>
+   UPLOAD_TOKEN=$(az functionapp config appsettings list --name $APP --resource-group $RG --query "[?name=='UPLOAD_TOKEN'].value | [0]" -o tsv)
+   curl -H "X-Upload-Token: $UPLOAD_TOKEN" -F "file=@test.jpeg" https://$APP.azurewebsites.net/api/upload
+   # expect HTTP 200 + JSON {blobName, container, size, message}  (the first call after idle can take ~10–20 s: Flex cold start)
+   curl -H "X-Upload-Token: wrong-token" -F "file=@test.jpeg" https://$APP.azurewebsites.net/api/upload
    # expect HTTP 401  (deliberate error for step 3)
    ```
-   If the first call unexpectedly returns 401, read the current token back and retry:
-   ```bash
-   az functionapp config appsettings list --name <functionAppName> --resource-group <rg> --query "[?name=='UPLOAD_TOKEN'].value" -o tsv
-   ```
-2. **Trace every hop in the Log Analytics workspace** (see [observability diagram](diagrams/observability.mermaid)); Portal → LAW `log-*` → **Logs**, using the KQL snippets from [README step 7 → "Explore observability"](../README.md#explore-observability-azure-monitor--log-analytics):
+   You can also open `https://<functionAppName>.azurewebsites.net/api/upload` in a browser: the HTML form asks for the token and the image.
+   Then wait ~30 seconds: Event Grid delivers the `BlobCreated` event, `AnalyzeImage` calls the model and writes the Cosmos document — check Portal → Cosmos → Data Explorer → `ImageAnalysis/results` for `id=test.jpeg` (caption, tags, objects).
+2. **Trace every hop in the Log Analytics workspace** (see [observability diagram](diagrams/observability.mermaid)); Portal → LAW `log-*` → **Logs**. First run the **end-to-end query** from [README step 7 → "Explore observability"](../README.md#explore-observability-azure-monitor--log-analytics) (set `FileName` to `test.jpeg`): it lists every hop of your upload in time order — upload function, blob storage, Event Grid → function, `AnalyzeImage`, Cosmos DB. Then drill into individual hops with the snippets below, taken from [README step 7 → "Explore observability"](../README.md#explore-observability-azure-monitor--log-analytics) (telemetry reaches the workspace after about 1–5 minutes — if a query is empty, wait and re-run it):
    - Upload function: `AppRequests | where Name == "UploadImage"` → the `/api/upload` **200 and 401** (`ResultCode`, `Url`).
-   - Function: `AppTraces | where Message contains "AnalyzeImage"` → `New blob detected(EventGrid)` + `Executed 'Functions.AnalyzeImage' (Succeeded)` + duration.
+   - Function: `AppTraces | where Message contains "AnalyzeImage"` → `New blob detected(EventGrid)` + `Executed 'Functions.AnalyzeImage' (Succeeded)` + duration. (Occasionally the first attempt fails — the model returned no usable JSON — and the blob trigger's automatic retry succeeds a few seconds later; see **Troubleshooting**.)
    - Storage: `StorageBlobLogs | where OperationName has "PutBlob"` → `test.jpeg` written.
    - Foundry model usage: `AzureMetrics | where ResourceProvider =~ "MICROSOFT.COGNITIVESERVICES" and MetricName in ("AzureOpenAIRequests","InputTokens","OutputTokens","TotalTokens","Latency")`; same data in the portal ai.azure.com → project → **Monitoring**.
    - Cosmos: `AzureDiagnostics | where ResourceProvider == "MICROSOFT.DOCUMENTDB" and Category == "DataPlaneRequests"`; and Portal → Cosmos → Data Explorer → `ImageAnalysis/results` → document `id=test.jpeg` with the `analysis` JSON.
@@ -376,7 +376,7 @@ flowchart LR
 - **P1-Q1:** Portal, Cloud Shell, CLI/PowerShell, ARM/Bicep, REST, SDKs, CI (GitHub Actions) — step 8 used CLI+Bicep (ARM engine), which is repeatable/scriptable vs. Portal clicks.
 - **P1-Q2:** deterministic per (subscription, rgName) → no collisions between students in different subscriptions; 16 hex chars because storage/Cosmos names have length limits and need lowercase alphanumerics.
 - **P1-Q3:** `storage.outputs.storageAccountName` passed as `storageAccountName` param to the `functionApp` module — outputs of one module become inputs of another (chaining); `dependsOn` is for ordering without data flow (e.g. rbac needs the RG).
-- **P1-Q5:** RG → Access control (IAM) → Role assignments; roles: Storage Blob Data Owner/Contributor, AcrPull, Foundry User, Monitoring Metrics Publisher, Cosmos DB Built-in Data Contributor — all to managed-identity principals, no keys. (CLI: assignments live on the individual resources, not the RG — `az role assignment list --resource-group` alone shows only RG-scope ones.)
+- **P1-Q5:** RG → Access control (IAM) → Role assignments; roles: Storage Blob Data Owner (host storage, blob trigger and the upload endpoint's blob writes), Storage Queue Data Contributor, Azure AI User ("Foundry User"), Monitoring Metrics Publisher, Cosmos DB Built-in Data Contributor — all to the function app's managed identity, no keys. (CLI: assignments live on the individual resources, not the RG — `az role assignment list --resource-group` alone shows only RG-scope ones.)
 - **P1-Q6:** none — everything is consumption/free-tier at this scale.
 - **P1-Q7:** the Flex Consumption function app exists but has no functions until the code is published in Phase 2.
 - **P2-Q1:** Container Apps + ACR cause problems on student subscriptions (Express environments reject system-assigned identities, registry auth, ACR Tasks are blocked). An HTTP function in the existing Flex function app needs no registry/image/container environment, adds no fixed cost and reuses the function's identity and deployment pipeline.
@@ -417,7 +417,11 @@ The issues students hit most often in the dry run:
 | Deployment fails on **role assignments** (`RoleAssignmentExists` / AAD propagation) | Re-run the **identical** `az deployment sub create` command — propagation usually completes on retry | [README step 4](../README.md#4-deploy-the-infrastructure), validation.md |
 | Deployment fails **midway** (e.g. a regional capacity error) | `az group delete --name <rg> --yes`, then re-run with a **fresh rgName + new deployment name** (`--name clc3-2026-r2`) in the next candidate region from preflight | [README step 4](../README.md#4-deploy-the-infrastructure), validation.md |
 | Upload returns **401** although you used the preflight token (a CI `infra-deploy` run rotated it to the `UPLOAD_TOKEN` secret) | Read the current token and retry: `az functionapp config appsettings list --name <functionAppName> --resource-group <rg> --query "[?name=='UPLOAD_TOKEN'].value" -o tsv` | validation.md E14 |
-| Function app shows **0 functions** / `invalid ELF header` after publish on macOS | Use the exact command in Phase 2 step 3 (`rm -rf .python_packages` + `PIP_PLATFORM=manylinux2014_x86_64 PIP_PYTHON_VERSION=3.13 PIP_ABI=cp313 PIP_ONLY_BINARY=:all:`), then confirm `1 functions loaded` in `AppTraces` | validation.md E15 |
+| Function app shows **0 functions** / `invalid ELF header` after publish on macOS | Use the exact command in Phase 2 step 3 (`rm -rf .python_packages` + `PIP_PLATFORM=manylinux2014_x86_64 PIP_PYTHON_VERSION=3.13 PIP_ABI=cp313 PIP_ONLY_BINARY=:all:`), then confirm `4 functions loaded` in `AppTraces` | validation.md E15 |
+| `preflight.sh` stops with *could NOT read the allowed-regions policy* | It deliberately suggests nothing it could not verify. Read your allowed regions in the portal (Policy → Assignments → *Allowed resource deployment regions* → Allowed locations) and re-run `bash scripts/preflight.sh --allowed-regions region1,region2` | [`scripts/README.md`](../scripts/README.md) section 1 |
+| Deployment denied with `RequestDisallowedByAzure` / *region not allowed* | The region is not in your subscription's allowed list. Re-run preflight and use its `RECOMMENDED LOCATION` (only allowed regions are suggested); fresh `rgName` + deployment name (location of an existing RG is immutable) | [`scripts/README.md`](../scripts/README.md) section 1 |
+| Upload returns **404** | The route is `/api/upload` (not `/upload`); check the `uploadUrl` deployment output. A 404 on `/api/health` too means the function code is not published yet — run `function-deploy` | Phase 2 |
+| `AnalyzeImage` failed once (`JSONDecodeError`) and then succeeded in `AppTraces` / `AppRequests` | Known, intermittent: the model occasionally returns no usable JSON (reasoning models can use up the token budget); blob triggers retry automatically, so the document still arrives. Only investigate if it never succeeds | Phase 3 step 2 |
 | Manual `func publish` while the CI `function-deploy` run is in flight → `409 DeploymentConflictException` | Wait for the workflow run to finish, then re-run your manual publish (or vice versa) | validation.md E19 |
 | KQL error **SEM0100** on `StorageBlobLogs` | The columns are `Uri`, `StatusCode`, `CallerIpAddress` — **not** `Uri_s`/`StatusCode_d`/`CallerIpAddress_s` | validation.md E17 |
 | Event Grid query returns **nothing on success** | Expected: the system topic logs only `DeliveryFailures`. A successful delivery is visible via `AppTraces \| where Message contains "New blob detected(EventGrid)"` | validation.md E18 |
