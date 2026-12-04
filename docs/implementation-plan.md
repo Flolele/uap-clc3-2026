@@ -1,5 +1,10 @@
 # Implementation Plan — Modernizing the CLC3 Azure Example (uap-clc3-2026)
 
+> **Historical design document.** This plan describes the original design with an **Azure Container App** (FastAPI)
+> + ACR for the upload. That part was replaced by an HTTP-triggered function (`src/image-analysis-function/upload.py`)
+> because Express environments and ACR break on Azure for Students subscriptions. Sections about Container Apps, ACR,
+> images and `containerapp-deploy` no longer apply; everything else (Foundry, Cosmos, Flex function, Event Grid) is current.
+
 **Date:** 2026-11-14
 **Source example:** https://github.com/juergenbr/fh-clc2025-breitenbaumer (Java 11 Consumption Function App + Logic App + Computer Vision v2.0/v3.2 + Cosmos DB)
 **Working repo:** `repos/uap-clc3-2026` (this repository)
