@@ -36,7 +36,7 @@ param location string
 param modelName string = 'gpt-4.1-mini'
 
 @description('Model version. NOTE: gpt-4o-mini (2024-07-18) is Deprecating and REJECTED for new deployments (verified 2026-11-14) — we default to gpt-5-mini (2025-08-07, GA). Check the deprecations page before the next semester.')
-param modelVersion string = '2025-08-07'
+param modelVersion string = '2025-04-14'
 
 @description('Deployment SKU (GlobalStandard = pay-per-token, cheapest for the exercise).')
 param modelSkuName string = 'GlobalStandard'
